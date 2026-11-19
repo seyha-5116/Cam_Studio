@@ -1,0 +1,41 @@
+# Local credentials and environment settings
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# User projects, source videos, generated audio, and exports
+/data/
+**/data/
+*.mp4
+*.mkv
+*.mov
+*.wav
+*.mp3
+*.zip
+*.sqlite
+*.sqlite3
+*.db
+
+# Local logs and runtime state
+/run-logs/
+*.log
+*.tmp
+*.bak
+*.tsbuildinfo
+**/.test-temp/
+.ruff_cache/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Python and frontend dependencies/build output
+.venv/
+**/.venv/
+frontend/node_modules/
+frontend/.next/
+
+# Local editor configuration
+.vscode/

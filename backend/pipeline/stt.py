@@ -1,0 +1,287 @@
+"""Stage 2 - chunked speech recognition with resume support."""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import re
+import subprocess
+import threading
+from pathlib import Path
+
+import config
+import db
+from pipeline.base import Reporter, build_timeline, project_dir
+from pipeline.chunker import merge_chunk_segments, plan_chunks
+from providers import media, stt as stt_provider
+
+CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+MUSIC_MARKERS = ("♪", "♫", "[music]", "[applause]", "[laughter]", "音乐", "音乐声")
+
+
+def classify_non_dialogue(
+    text: str,
+    start: float,
+    end: float,
+    *,
+    language: str = "zh",
+    repeat_count: int = 1,
+) -> str | None:
+    """Return a reason when a Whisper segment is not spoken dialogue."""
+    clean = (text or "").strip()
+    if not clean:
+        return "empty"
+    lowered = clean.lower()
+    if any(marker in lowered for marker in MUSIC_MARKERS):
+        return "music"
+    if (float(end) - float(start)) < 0.55 and len(clean) <= 3:
+        return "too_short"
+    source_lang = (language or "zh").lower()
+    if source_lang in {"zh", "yue", "cmn", "auto", ""}:
+        if not CJK_RE.search(clean) and not ALNUM_RE.search(clean):
+            return "no_speech"
+    if repeat_count >= 3 and len(clean) < 20:
+        return "repeated"
+    return None
+
+
+def _slice(ffmpeg: str, src: Path, dst: Path, start: float, duration: float) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [ffmpeg, "-y", "-ss", str(start), "-t", str(duration), "-i", str(src), "-c", "copy", str(dst)],
+        capture_output=True,
+        timeout=600,
+    )
+
+
+def chunks_in_range(chunks: list[dict], limit: float) -> list[dict]:
+    """Keep only chunks that start inside the requested test range."""
+    if limit <= 0:
+        return chunks
+    return [chunk for chunk in chunks if float(chunk.get("start") or 0) < limit]
+
+
+def _apply_test_range(project: dict, segments: list[dict]) -> list[dict]:
+    limit = float(project.get("test_seconds") or 0)
+    if limit <= 0:
+        return segments
+    return [s for s in segments if float(s.get("end") or 0) <= limit]
+
+
+async def _demo(project: dict, report: Reporter) -> None:
+    segments, duration = build_timeline()
+    segments = _apply_test_range(project, segments)
+    db.update_project(project["id"], duration=round(duration, 3), speech_duration=round(duration, 3))
+    with db.connect() as conn:
+        conn.execute("DELETE FROM segments WHERE project_id = ?", (project["id"],))
+    db.insert_segments(
+        project["id"],
+        [
+            {
+                "idx": s["idx"],
+                "start": s["start"],
+                "end": s["end"],
+                "text_zh": s["text_zh"],
+                "text_km_draft": "",
+                "text_km_final": "",
+                "speaker_id": None,
+            }
+            for s in segments
+        ],
+    )
+    await report(100)
+
+
+async def run(project: dict, report: Reporter) -> None:
+    pid = project["id"]
+    folder = project_dir(pid)
+
+    if config.DEMO_ENABLED and project.get("source_type") == "demo":
+        await _demo(project, report)
+        return
+
+    status = stt_provider.import_status()
+    if not status.get("ok"):
+        raise RuntimeError(
+            "មិនអាចបកប្រែសំឡេងបានទេ៖ faster-whisper មិនទាន់ដំឡើង។ "
+            "សូមដំឡើង `pip install faster-whisper` ឬកំណត់ DEMO=1 សម្រាប់ទិន្នន័យសាកល្បង។"
+        )
+
+    ffmpeg = media.ensure_ffmpeg()
+    duration = float(project.get("duration") or 0)
+    if duration <= 0:
+        raise RuntimeError("រយៈពេលវីដេអូមិនត្រឹមត្រូវ។")
+
+    chunks = db.get_chunks(pid)
+    if not chunks:
+        chunks = plan_chunks(duration)
+        db.set_chunks(pid, chunks)
+    limit = float(project.get("test_seconds") or 0)
+    if limit > 0:
+        # Only transcribe chunks inside the test range; the continue run picks
+        # up the remaining chunks without redoing these.
+        chunks = chunks_in_range(chunks, limit)
+
+    full_audio = folder / "audio" / "full.wav"
+    if not full_audio.is_file() or full_audio.stat().st_size <= 44:
+        full_audio.unlink(missing_ok=True)
+        source = _source(project)
+        if not source:
+            raise RuntimeError("រកមិនឃើញឯកសារវីដេអូដើម។")
+        if not await asyncio.to_thread(media.extract_audio, source, full_audio, 16000):
+            raise RuntimeError("មិនអាចទាញសំឡេងចេញពីវីដេអូបានទេ។")
+
+    chunk_dir = folder / "chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    language = project.get("language") or "zh"
+    settings = db.get_settings()
+    total = len(chunks)
+    done = 0
+
+    for chunk in chunks:
+        idx = chunk["idx"]
+        out_json = chunk_dir / f"chunk_{idx:04d}.json"
+        if chunk.get("stt_status") == "done" and out_json.exists():
+            try:
+                cached_rows = json.loads(out_json.read_text(encoding="utf-8"))
+                if isinstance(cached_rows, list):
+                    done += 1
+                    await report(done / total * 100)
+                    continue
+            except (OSError, json.JSONDecodeError):
+                # A prior interrupted write must not poison every resume.
+                pass
+            db.update_chunk(pid, idx, status="pending", stt_status="pending", error=None)
+
+        db.update_chunk(pid, idx, status="running", stt_status="running", error=None)
+        audio_path = chunk_dir / f"chunk_{idx:04d}.wav"
+        if not audio_path.exists():
+            _slice(ffmpeg, full_audio, audio_path, float(chunk["start"]), float(chunk["end"]) - float(chunk["start"]))
+        try:
+            loop = asyncio.get_running_loop()
+            completed_chunks = done
+            last_reported = 0.0
+            progress_active = threading.Event()
+            progress_active.set()
+
+            async def persist_chunk_progress(stage_pct: float) -> None:
+                if progress_active.is_set():
+                    await report(stage_pct)
+
+            def report_chunk_progress(pct: float) -> None:
+                nonlocal last_reported
+                if not progress_active.is_set() or pct <= last_reported:
+                    return
+                last_reported = pct
+                stage_pct = (completed_chunks + pct / 100) / total * 100
+                future: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(
+                    persist_chunk_progress(stage_pct), loop
+                )
+                try:
+                    future.result()
+                except concurrent.futures.CancelledError:
+                    return
+
+            try:
+                rows = await asyncio.to_thread(
+                    stt_provider.transcribe,
+                    audio_path,
+                    language=language,
+                    size=settings.get("stt_model"),
+                    device=settings.get("stt_device"),
+                    compute=settings.get("stt_compute"),
+                    progress=report_chunk_progress,
+                )
+            finally:
+                progress_active.clear()
+            temporary_json = out_json.with_suffix(".json.tmp")
+            temporary_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+            temporary_json.replace(out_json)
+            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path=audio_path.name)
+        except Exception as exc:
+            db.update_chunk(pid, idx, status="error", stt_status="error", error=str(exc))
+            raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: {exc}") from exc
+        done += 1
+        await report(done / total * 100)
+
+    per_chunk: list[tuple[dict, list[dict]]] = []
+    for chunk in chunks:
+        path = chunk_dir / f"chunk_{chunk['idx']:04d}.json"
+        if not path.exists():
+            continue
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        per_chunk.append((chunk, rows))
+
+    merged = merge_chunk_segments(
+        per_chunk, overlap=config.CHUNK_OVERLAP, duration=duration
+    )
+    merged = _apply_test_range(project, merged)
+    if not merged:
+        raise RuntimeError(
+            "រកមិនឃើញសំឡេងនិយាយក្នុងវីដេអូនេះទេ។ សូមពិនិត្យឯកសារ ឬភាសាប្រភព។"
+        )
+
+    repeat_counts: dict[str, int] = {}
+    for row in merged:
+        key = "".join(row["text"].split()).lower()
+        repeat_counts[key] = repeat_counts.get(key, 0) + 1
+
+    prepared = []
+    for row in merged:
+        key = "".join(row["text"].split()).lower()
+        reason = classify_non_dialogue(
+            row["text"],
+            row["start"],
+            row["end"],
+            language=language,
+            repeat_count=repeat_counts.get(key, 1),
+        )
+        prepared.append(
+            {
+                "idx": row["idx"],
+                "start": row["start"],
+                "end": row["end"],
+                "text_zh": row["text"],
+                "text_km_draft": "",
+                "text_km_final": "",
+                "speaker_id": None,
+                "non_dialogue": 1 if reason else 0,
+                "dialogue_reason": reason,
+            }
+        )
+
+    with db.connect() as conn:
+        conn.execute("DELETE FROM segments WHERE project_id = ?", (pid,))
+    db.insert_segments(pid, prepared)
+    db.clear_flags(pid)
+    for row in prepared:
+        if row["non_dialogue"]:
+            with db.connect() as conn:
+                found = conn.execute(
+                    "SELECT id FROM segments WHERE project_id = ? AND idx = ?",
+                    (pid, row["idx"]),
+                ).fetchone()
+            if found:
+                db.add_flag(int(found["id"]), pid, "non_dialogue", row["dialogue_reason"] or "")
+    db.update_project(pid, speech_duration=round(sum(s["end"] - s["start"] for s in merged), 3))
+    await report(100)
+
+
+def _source(project: dict) -> Path | None:
+    folder = project_dir(project["id"])
+    rel = project.get("source_path")
+    if rel:
+        candidate = folder / rel
+        if candidate.exists():
+            return candidate
+    candidates = sorted(
+        (
+            path
+            for path in folder.glob("source.*")
+            if path.is_file() and not path.name.endswith((".part", ".ytdl"))
+        ),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None

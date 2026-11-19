@@ -1,0 +1,30 @@
+:root {
+  --bg-0: #091114;
+  --bg-1: #0d171a;
+  --bg-2: #122025;
+  --surface: rgba(20, 34, 37, 0.72);
+  --surface-2: rgba(25, 41, 43, 0.82);
+  --surface-3: rgba(34, 53, 54, 0.92);
+  --line: rgba(199, 225, 212, 0.1);
+  --line-strong: rgba(199, 225, 212, 0.18);
+  --text: #edf5f1;
+  --text-soft: #cfddd6;
+  --muted: #9aada5;
+  --faint: #71847d;
+  --jade: #4dd6ad;
+  --jade-soft: #83e4c3;
+  --aqua: #69cbd1;
+  --gold: #e8b875;
+  --rose: #f17e88;
+  --violet: #b8a2e8;
+  --radius-sm: 10px;
+  --radius: 15px;
+  --radius-lg: 20px;
+  --radius-xl: 26px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-soft: cubic-bezier(0.4, 0, 0.2, 1);
+  --shadow-panel: 0 24px 64px -38px rgba(0, 0, 0, 0.78);
+  --shadow-glow: 0 0 0 1px rgba(77, 214, 173, 0.16), 0 22px 58px -34px rgba(38, 169, 133, 0.4);
+  --font-sans: "Poppins", "Kantumruy Pro", "Noto Sans Khmer", system-ui, sans-serif;
+  --font-khmer: "Kantumruy Pro", "Noto Sans Khmer", sans-serif;
+}

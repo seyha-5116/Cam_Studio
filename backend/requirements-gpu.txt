@@ -1,0 +1,7 @@
+# Optional CUDA runtimes for CTranslate2 and Demucs on Windows.
+# Install only on NVIDIA systems; the PyTorch CUDA wheel is about 2.5 GB.
+--extra-index-url https://download.pytorch.org/whl/cu124
+nvidia-cublas-cu12==12.5.3.2
+nvidia-cudnn-cu12==9.3.0.75
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
