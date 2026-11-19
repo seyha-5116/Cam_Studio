@@ -32,7 +32,7 @@ import {
   Zap,
   Search,
 } from "lucide-react";
-import { UploadDropzone } from "@/components/UploadDropzone";
+import { UploadDropzone, validateUploadFile } from "@/components/UploadDropzone";
 import { ProjectCard } from "@/components/ProjectCard";
 import { EmptyState } from "@/components/EmptyState";
 import { useToast } from "@/components/ToastProvider";
@@ -207,6 +207,13 @@ export default function HomePage() {
 
   const createProject = async () => {
     if (!canCreate || creating) return;
+    if (mode === "upload" && file) {
+      const problem = validateUploadFile(file);
+      if (problem) {
+        toast("error", problem, "ឯកសារមិនត្រឹមត្រូវ");
+        return;
+      }
+    }
     setCreating(true);
     try {
       const form = new FormData();
@@ -237,7 +244,7 @@ export default function HomePage() {
         toast(
           "success",
           testSeconds
-            ? `កំពុងសាកល្បង ${testSeconds} នាទីដំបូង។`
+            ? `កំពុងសាកល្បង ${testSeconds} វិនាទីដំបូង។`
             : "បានបង្កើតគម្រោង និងចាប់ផ្តើម pipeline!",
           "ជោគជ័យ"
         );

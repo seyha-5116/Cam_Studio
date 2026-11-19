@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -154,8 +155,11 @@ def _run_demucs(
         torch.backends.cudnn.enabled = False
     model_cache.mkdir(parents=True, exist_ok=True)
     model = _load_demucs_model(model_cache)
-    model.cpu()
     model.eval()
+    # Move the model to the target device once, up front: apply_model() is
+    # called per chunk, and a model left on CPU while the device is CUDA
+    # would pay a transfer (or silently run on CPU) on every chunk.
+    model.to(device)
     if model.samplerate != AUDIO_SAMPLE_RATE or model.audio_channels != 2:
         raise RuntimeError(
             "Demucs model must support stereo audio at 44.1 kHz."
@@ -163,7 +167,17 @@ def _run_demucs(
     if "vocals" not in model.sources:
         raise RuntimeError("The Demucs model does not provide a vocals stem.")
 
-    frame_count, mean, std = _audio_statistics(source)
+    # One physical read of the stereo WAV: the stats pass and the chunk pass
+    # used to re-read the whole file from disk. A read-only memmap serves the
+    # second pass from the OS page cache instead, and both passes work on
+    # zero-copy views of the same mapping.
+    mapped = _memmap_stereo_wav(source)
+    if mapped is not None:
+        frame_count, mean, std = _audio_statistics_from_array(mapped)
+        audio_chunks = _audio_chunks_from_array(mapped)
+    else:
+        frame_count, mean, std = _audio_statistics(source)
+        audio_chunks = _audio_chunks(source)
     background = output_dir / MODEL / source.stem / "no_vocals.wav"
     background.parent.mkdir(parents=True, exist_ok=True)
     temporary_background = background.with_name("no_vocals.tmp.wav")
@@ -207,7 +221,7 @@ def _run_demucs(
     try:
         with torch.no_grad():
             total_chunks = (frame_count + AUDIO_SAMPLE_RATE * SEPARATION_CHUNK_SECONDS - 1) // (AUDIO_SAMPLE_RATE * SEPARATION_CHUNK_SECONDS)
-            for index, audio in enumerate(_audio_chunks(source), start=1):
+            for index, audio in enumerate(audio_chunks, start=1):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
                         "Dialogue separation exceeded the six-hour limit."
@@ -335,6 +349,94 @@ def _audio_chunks(source: Path):
             yield torch.from_numpy(samples)
 
 
+def _wav_data_offset(path: Path) -> tuple[int, int] | None:
+    """Byte offset and size of the 'data' chunk in a WAV file, or None."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(12)
+            if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return None
+            offset = 12
+            while True:
+                chunk_header = handle.read(8)
+                if len(chunk_header) < 8:
+                    return None
+                chunk_id, chunk_size = struct.unpack("<4sI", chunk_header)
+                if chunk_id == b"data":
+                    return offset + 8, chunk_size
+                # Chunks are word-aligned.
+                skip = chunk_size + (chunk_size & 1)
+                handle.seek(skip, 1)
+                offset += 8 + skip
+    except OSError:
+        return None
+
+
+def _memmap_stereo_wav(source: Path) -> np.ndarray | None:
+    """Read-only int16 memmap of stereo 44.1 kHz PCM16 WAV data, or None.
+
+    Returns None for any unusual layout so the caller falls back to the
+    original streamed wave reads.
+    """
+    try:
+        with wave.open(str(source), "rb") as audio_file:
+            channels = audio_file.getnchannels()
+            width = audio_file.getsampwidth()
+            rate = audio_file.getframerate()
+            frames = audio_file.getnframes()
+        if channels != 2 or width != 2 or rate != AUDIO_SAMPLE_RATE or frames <= 0:
+            return None
+        found = _wav_data_offset(source)
+        if found is None:
+            return None
+        data_offset, data_bytes = found
+        if data_bytes < frames * channels * width:
+            return None
+        return np.memmap(
+            source,
+            dtype="<i2",
+            mode="r",
+            offset=data_offset,
+            shape=(frames, channels),
+        )
+    except Exception:
+        LOGGER.debug(
+            "Could not memory-map stereo audio; falling back to streamed reads",
+            exc_info=True,
+        )
+        return None
+
+
+def _audio_statistics_from_array(samples: np.ndarray) -> tuple[int, float, float]:
+    """Same mean/std math as _audio_statistics, over memmap block views."""
+    total_frames = int(samples.shape[0])
+    total = 0.0
+    total_squares = 0.0
+    chunk_frames = AUDIO_SAMPLE_RATE * SEPARATION_CHUNK_SECONDS
+    for start in range(0, total_frames, chunk_frames):
+        block = samples[start:start + chunk_frames].astype(np.float64) / 32768.0
+        mono = block.mean(axis=1)
+        total += float(mono.sum())
+        total_squares += float(np.square(mono).sum())
+    if total_frames == 0:
+        raise RuntimeError("The extracted stereo audio is empty.")
+    mean = total / total_frames
+    variance = max(
+        0.0,
+        (total_squares - total * total / total_frames) / max(total_frames - 1, 1),
+    )
+    return total_frames, mean, variance**0.5
+
+
+def _audio_chunks_from_array(samples: np.ndarray):
+    import torch
+
+    chunk_frames = AUDIO_SAMPLE_RATE * SEPARATION_CHUNK_SECONDS
+    for start in range(0, samples.shape[0], chunk_frames):
+        block = samples[start:start + chunk_frames]
+        yield torch.from_numpy(block.astype(np.float32).T.copy() / 32768.0)
+
+
 def _separate(
     source: Path, audio_folder: Path, model_cache: Path | None = None,
     progress_callback: Callable[[float, int, int], None] | None = None,
@@ -347,7 +449,10 @@ def _separate(
     model_cache = model_cache or audio_folder.parent / "models" / "torch"
     model_cache.mkdir(parents=True, exist_ok=True)
     requested = os.getenv("KHMERDUB_DEMUCS_DEVICE", "auto").strip().lower()
-    os.environ["KHMERDUB_DEMUCS_OVERLAP"] = "0.25"
+    # Balanced uses a smaller apply_model overlap (0.1 vs 0.25): the extra
+    # overlapped segment work mostly guards chunk edges, and 0.1 keeps that
+    # while cutting ~15% of the model passes. Quality keeps 0.25 + 1 shift.
+    os.environ["KHMERDUB_DEMUCS_OVERLAP"] = "0.25" if preset == "quality" else "0.1"
     os.environ["KHMERDUB_DEMUCS_SHIFTS"] = "1" if preset == "quality" else "0"
     use_cuda = requested not in {"cpu", "false", "0"} and _cuda_available()
     attempts: list[tuple[str, bool]] = []
@@ -380,6 +485,15 @@ def _separate(
                     device,
                     model_cache,
                     **worker_options,
+                )
+                # Log which device actually produced the stem: on CUDA-capable
+                # machines the first attempt is cuda (with a cuDNN-disabled
+                # retry), otherwise cpu. This line is the record of what ran.
+                LOGGER.info(
+                    "Dialogue separation succeeded on device=%s (attempt %d/%d)",
+                    device,
+                    index + 1,
+                    len(attempts),
                 )
                 break
             except Exception as exc:
@@ -431,11 +545,20 @@ async def run(project: dict, report: Reporter) -> None:
             return
 
     if preset == "fast":
-        # Fast mode keeps an export-compatible full-length background WAV using
-        # FFmpeg only. The original dialogue remains, so dubbed mixes may include it.
+        # Fast bypass: skip Demucs entirely and keep an export-compatible
+        # full-length background WAV using FFmpeg stereo extraction only.
+        # This is the intended path when Demucs is unavailable, too slow on
+        # CPU, or the user chose speed over separation. Trade-off: the
+        # original dialogue stays in the background stem, so the dubbed mix
+        # may include it. The ".preset" marker records that this file came
+        # from the fast path so a later balanced/quality run re-separates.
+        LOGGER.info(
+            "Dialogue separation bypassed (speed_preset=fast): using FFmpeg stereo extract, no Demucs"
+        )
         temporary = background.with_name("background.fast.tmp.wav")
         await report(3)
         await asyncio.to_thread(media.extract_stereo_audio, source, temporary)
+        await report(50)
         os.replace(temporary, background)
         background.with_suffix(".preset").write_text("fast", encoding="utf-8")
         await report(100)

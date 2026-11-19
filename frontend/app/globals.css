@@ -354,6 +354,7 @@
   }
 
   .btn-sm {
+    min-height: 2rem;
     padding: 0.42rem 0.7rem;
     font-size: 0.85rem;
     border-radius: 9px;
@@ -365,8 +366,8 @@
     border-radius: 11px;
   }
   .btn-icon.btn-sm {
-    width: 1.95rem;
-    height: 1.95rem;
+    width: 2rem;
+    height: 2rem;
     border-radius: 9px;
   }
 
@@ -699,6 +700,23 @@
     conic-gradient(from var(--credit-angle), #a78bfa, #22d3ee, #f0abfc, #fbbf24, #a78bfa) border-box;
 }
 
+@keyframes rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes wave {
+  0%, 100% { transform: scaleY(0.4); }
+  50% { transform: scaleY(1); }
+}
+@keyframes gradientMove {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
 @keyframes creditBorderOrbit {
   to { --credit-angle: 360deg; }
 }
@@ -722,4 +740,33 @@
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Editor shell utilities (KhmerDub redesign — page shell only). */
+.editor-panel {
+  background: rgba(9, 17, 20, 0.55);
+}
+.editor-panel-header {
+  background: rgba(255, 255, 255, 0.02);
+}
+.editor-tab {
+  border-radius: 0.65rem;
+  padding: 0.45rem 0.75rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.6);
+  transition: background-color 0.2s var(--ease), color 0.2s var(--ease);
+}
+.editor-tab:hover {
+  color: rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.04);
+}
+.editor-tab-active {
+  color: #fff;
+  background: rgba(52, 211, 153, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(52, 211, 153, 0.25);
+}
+.editor-tab:focus-visible {
+  outline: 2px solid rgba(52, 211, 153, 0.75);
+  outline-offset: 2px;
 }

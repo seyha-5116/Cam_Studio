@@ -18,6 +18,11 @@ export function VideoStage({
   onSelect,
   design,
   onDesignChange,
+  onTimeUpdate,
+  playbackCommand,
+  mutedDub,
+  mutedBackground,
+  showCaptions = true,
 }: {
   videoUrl: string | null | undefined;
   backgroundAudioUrl: string | null | undefined;
@@ -29,6 +34,18 @@ export function VideoStage({
   onSelect: (id: number) => void;
   design: EditorDesign;
   onDesignChange: (patch: Partial<EditorDesign>) => void;
+  /** Throttled video-time callback (only fires when time moved > 0.25s). */
+  onTimeUpdate?: (time: number) => void;
+  /** Page-level playback requests (Space play/pause, M mute dub). */
+  playbackCommand?: { action: "toggle-play" | "toggle-dub"; nonce: number } | null;
+  /** Page-level track mutes (editor top bar / timeline mute-solo). Effective
+   *  dub = the stage's own dub toggle AND !mutedDub. */
+  mutedDub?: boolean;
+  /** Page-level mute for the background-music track: silences it (volume 0)
+   *  while keeping it in sync, so unmuting resumes instantly. */
+  mutedBackground?: boolean;
+  /** Hide the Khmer caption overlay (captions track mute). Defaults to true. */
+  showCaptions?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -38,8 +55,25 @@ export function VideoStage({
   const playingAudio = useRef<Set<HTMLAudioElement>>(new Set());
   const shownId = useRef<number | null>(null);
   const dubRef = useRef(true);
+  // Refs to the latest props so the sync loop below stays mounted once
+  // (per video) and typing/editing never tears down dub playback.
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+  const backgroundAudioUrlRef = useRef(backgroundAudioUrl);
+  backgroundAudioUrlRef.current = backgroundAudioUrl;
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  onTimeUpdateRef.current = onTimeUpdate;
+  const lastReportedTime = useRef(0);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [dub, setDub] = useState(true);
+  const [dubVolume, setDubVolume] = useState(1);
+  const [backgroundVolume, setBackgroundVolume] = useState(0.12);
+  const dubVolumeRef = useRef(dubVolume);
+  dubVolumeRef.current = dubVolume;
+  const backgroundVolumeRef = useRef(backgroundVolume);
+  backgroundVolumeRef.current = backgroundVolume;
+  const mutedBackgroundRef = useRef(mutedBackground);
+  mutedBackgroundRef.current = mutedBackground;
   const [failed, setFailed] = useState(false);
   const [sourceRatio, setSourceRatio] = useState(16 / 9);
   const [videoTime, setVideoTime] = useState(0);
@@ -66,9 +100,10 @@ export function VideoStage({
   };
 
   useEffect(() => {
-    dubRef.current = dub;
-    if (!dub) pauseSpeech();
-  }, [dub]);
+    // Effective dub = the stage's own dub toggle AND the page-level track mute.
+    dubRef.current = dub && !mutedDub;
+    if (!dubRef.current) pauseSpeech();
+  }, [dub, mutedDub]);
 
   useEffect(() => {
     if (!seek) return;
@@ -94,6 +129,37 @@ export function VideoStage({
     setFailed(false);
   }, [videoUrl, backgroundAudioUrl]);
 
+  // Page-level playback commands (Space / M from the editor page).
+  useEffect(() => {
+    if (!playbackCommand) return;
+    const video = videoRef.current;
+    if (playbackCommand.action === "toggle-dub") {
+      setDub((value) => !value);
+      return;
+    }
+    if (!video) return;
+    if (video.paused) {
+      void video.play().catch(() => undefined);
+    } else {
+      video.pause();
+    }
+  }, [playbackCommand]);
+
+  // Clear cached dub clips + pause everything on unmount.
+  useEffect(() => {
+    return () => {
+      playingAudio.current.forEach((audio) => audio.pause());
+      playingAudio.current.clear();
+      audioCache.current.forEach((audio) => {
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+      });
+      audioCache.current.clear();
+      backgroundRef.current?.pause();
+    };
+  }, []);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -101,7 +167,7 @@ export function VideoStage({
 
     const syncBackground = (play: boolean) => {
       const background = backgroundRef.current;
-      if (!background || !backgroundAudioUrl) return;
+      if (!background || !backgroundAudioUrlRef.current) return;
       try {
         if (Math.abs(background.currentTime - video.currentTime) > 0.35) {
           background.currentTime = video.currentTime;
@@ -110,7 +176,7 @@ export function VideoStage({
         /* audio metadata may not be ready during the initial seek */
       }
       background.playbackRate = video.playbackRate;
-      background.volume = 0.12;
+      background.volume = mutedBackgroundRef.current ? 0 : backgroundVolumeRef.current;
       if (play && background.paused) {
         background.play().catch(() => undefined);
       } else if (!play) {
@@ -127,6 +193,18 @@ export function VideoStage({
         audio.preload = "auto";
         audio.load();
         audioCache.current.set(url, audio);
+        // Evict oldest clips once the cache grows past ~10, keeping the
+        // clip for the current segment and anything still playing.
+        if (audioCache.current.size > 10) {
+          for (const [key, cached] of audioCache.current) {
+            if (audioCache.current.size <= 10) break;
+            if (key === url || cached === audioRef.current) continue;
+            cached.pause();
+            cached.removeAttribute("src");
+            cached.load();
+            audioCache.current.delete(key);
+          }
+        }
       }
       if (audioRef.current !== audio) {
         audioRef.current = audio;
@@ -137,10 +215,11 @@ export function VideoStage({
 
     // Runs every animation frame so speech starts on the exact frame the
     // character appears, instead of on the coarse `timeupdate` clock.
+    // Reads segments from segmentsRef so editing text never restarts this loop.
     const sync = () => {
       const t = video.currentTime;
       syncBackground(!video.paused);
-      const current = segments.find((seg) => t >= seg.start && t < seg.end) || null;
+      const current = segmentsRef.current.find((seg) => t >= seg.start && t < seg.end) || null;
       if (shownId.current !== (current?.id ?? null)) {
         shownId.current = current?.id ?? null;
         setActiveId(shownId.current);
@@ -155,6 +234,9 @@ export function VideoStage({
       }
       const audio = acquire(current);
       if (!audio) return;
+      if (Math.abs(audio.volume - dubVolumeRef.current) > 0.01) {
+        audio.volume = dubVolumeRef.current;
+      }
       const slot = Math.max(0.2, current.end - current.start);
       const measured = Number(current.tts_duration) || 0;
       const duration = measured > 0 ? measured : slot;
@@ -239,7 +321,9 @@ export function VideoStage({
       syncBackground(false);
       pauseSpeech();
     };
-  }, [segments, backgroundAudioUrl]);
+    // Mounted once per video (videoUrl only): segment edits and background
+    // URL changes flow through refs, so typing never interrupts playback.
+  }, [videoUrl]);
 
   if (!videoUrl || failed) {
     return (
@@ -250,17 +334,17 @@ export function VideoStage({
             <img src={assetUrl(poster)} alt="" className="absolute inset-0 h-full w-full object-cover opacity-30" />
           ) : null}
           <div className="relative z-10 flex max-w-md flex-col items-center gap-2 px-6 text-center">
-            <div className="grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/40">
+            <div className="grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/60">
               <Film size={20} />
             </div>
             <div className="font-khmer text-[14px] text-white/60">
               {failed ? "មិនអាចលេងវីដេអូនេះក្នុង browser បានទេ" : "មិនទាន់មានវីដេអូសម្រាប់គម្រោងនេះ"}
             </div>
-            <p className="font-khmer text-[12px] leading-relaxed text-white/30">
+            <p className="font-khmer text-xs leading-relaxed text-white/60">
               អ្នកនៅតែអាចកែអត្ថបទ និងសាកល្បងសំឡេងតាមប្រយោគបានធម្មតា។
             </p>
           </div>
-          {caption ? <Caption segment={caption} speaker={speakerMap[caption.speaker_id || ""]} design={design} /> : null}
+          {caption && showCaptions ? <Caption segment={caption} speaker={speakerMap[caption.speaker_id || ""]} design={design} /> : null}
           <CreatorMark design={design} onPosition={onDesignChange} time={videoTime} playing={videoPlaying} />
         </div>
       </div>
@@ -272,7 +356,7 @@ export function VideoStage({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] bg-black/20 px-3 py-3 sm:px-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5" role="group" aria-label="Video frame ratio">
-            <span className="mr-1 font-khmer text-[11px] text-white/35">ស៊ុម</span>
+            <span className="mr-1 font-khmer text-xs text-white/60">ស៊ុម</span>
             {(["source", "16:9", "9:16", "1:1", "4:5"] as const).map((ratio) => (
               <button
                 key={ratio}
@@ -280,10 +364,10 @@ export function VideoStage({
                 onClick={() => onDesignChange({ frameRatio: ratio })}
                 aria-pressed={design.frameRatio === ratio}
                 className={cn(
-                  "rounded-lg border px-2 py-1.5 text-[10.5px] font-semibold transition",
+                  "rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition",
                   design.frameRatio === ratio
                     ? "border-emerald-300/40 bg-emerald-300/10 text-emerald-200"
-                    : "border-white/[0.08] bg-white/[0.025] text-white/45 hover:text-white/75"
+                    : "border-white/[0.08] bg-white/[0.025] text-white/60 hover:text-white/75"
                 )}
               >
                 {ratio === "source" ? "ដើម" : ratio}
@@ -301,8 +385,8 @@ export function VideoStage({
                 })}
                 aria-pressed={design.videoFit === fit}
                 className={cn(
-                  "rounded-md px-2 py-1 text-[10.5px] transition",
-                  design.videoFit === fit ? "bg-white/10 text-white/85" : "text-white/40 hover:text-white/70"
+                  "rounded-md px-2.5 py-1.5 text-xs transition",
+                  design.videoFit === fit ? "bg-white/10 text-white/85" : "text-white/60 hover:text-white/70"
                 )}
               >
                 {fit === "contain" ? "សមទាំងមូល" : "បំពេញស៊ុម"}
@@ -315,6 +399,7 @@ export function VideoStage({
             type="button"
             onClick={() => onDesignChange({ videoZoom: Math.max(design.videoFit === "cover" ? 1 : 0.5, Math.round((design.videoZoom - 0.1) * 10) / 10) })}
             aria-label="Zoom out"
+            title="Zoom out"
             disabled={design.videoZoom <= (design.videoFit === "cover" ? 1 : 0.5)}
             className="grid h-8 w-8 place-items-center rounded-lg border border-white/[0.08] text-white/55 transition hover:bg-white/[0.06] hover:text-white"
           >
@@ -334,17 +419,18 @@ export function VideoStage({
             type="button"
             onClick={() => onDesignChange({ videoZoom: Math.min(2, Math.round((design.videoZoom + 0.1) * 10) / 10) })}
             aria-label="Zoom in"
+            title="Zoom in"
             className="grid h-8 w-8 place-items-center rounded-lg border border-white/[0.08] text-white/55 transition hover:bg-white/[0.06] hover:text-white"
           >
             <ZoomIn size={14} />
           </button>
-          <span className="w-10 text-right text-[10.5px] tabular-nums text-white/40">{Math.round(design.videoZoom * 100)}%</span>
+          <span className="w-11 text-right text-xs tabular-nums text-white/60">{Math.round(design.videoZoom * 100)}%</span>
           <button
             type="button"
             onClick={() => onDesignChange({ videoZoom: 1, videoFit: "contain", frameRatio: "source" })}
             aria-label="Reset preview framing"
             title="កំណត់ស៊ុមឡើងវិញ"
-            className="grid h-8 w-8 place-items-center rounded-lg border border-white/[0.08] text-white/45 transition hover:bg-white/[0.06] hover:text-white"
+            className="grid h-8 w-8 place-items-center rounded-lg border border-white/[0.08] text-white/60 transition hover:bg-white/[0.06] hover:text-white"
           >
             <RotateCcw size={13} />
           </button>
@@ -353,7 +439,7 @@ export function VideoStage({
       <div className="bg-[#050909] px-2 py-3 sm:px-5 sm:py-5">
         <div
           className="relative mx-auto overflow-hidden bg-black shadow-[0_16px_50px_rgba(0,0,0,0.42)] ring-1 ring-white/[0.08]"
-          style={{ width: "100%", maxWidth: `${frameMaxWidth}px`, aspectRatio: design.frameRatio }}
+          style={{ width: "100%", maxWidth: `${frameMaxWidth}px`, aspectRatio: frameRatio }}
         >
           <video
             ref={videoRef}
@@ -363,7 +449,15 @@ export function VideoStage({
             preload="metadata"
             playsInline
             muted
-            onTimeUpdate={(event) => setVideoTime(event.currentTarget.currentTime)}
+            onTimeUpdate={(event) => {
+              const t = event.currentTarget.currentTime;
+              setVideoTime(t);
+              // Throttled lift: only report when time moved > 0.25s.
+              if (Math.abs(t - lastReportedTime.current) > 0.25) {
+                lastReportedTime.current = t;
+                onTimeUpdateRef.current?.(t);
+              }
+            }}
             onSeeking={(event) => setVideoTime(event.currentTarget.currentTime)}
             onPlay={() => setVideoPlaying(true)}
             onPause={() => setVideoPlaying(false)}
@@ -385,32 +479,66 @@ export function VideoStage({
               className="hidden"
             />
           ) : null}
-          {active ? <Caption segment={active} speaker={speakerMap[active.speaker_id || ""]} design={design} /> : null}
-          {design.creatorSafeZone ? <div aria-hidden="true" className="pointer-events-none absolute inset-[6%_6%_20%] z-[5] rounded-lg border border-dashed border-cyan-200/20"><span className="absolute -bottom-5 left-1 text-[8px] text-cyan-100/35">SAFE AREA</span></div> : null}
+          {active && showCaptions ? <Caption segment={active} speaker={speakerMap[active.speaker_id || ""]} design={design} /> : null}
+          {design.creatorSafeZone ? <div aria-hidden="true" className="pointer-events-none absolute inset-[6%_6%_20%] z-[5] rounded-lg border border-dashed border-cyan-200/20"><span className="absolute -bottom-5 left-1 text-[10px] text-cyan-100/60">SAFE AREA</span></div> : null}
           <CreatorMark design={design} onPosition={onDesignChange} time={videoTime} playing={videoPlaying} />
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.06] px-3 py-2.5">
         <button
           onClick={() => setDub((value) => !value)}
-          className={cn("btn btn-ghost btn-sm", dub ? "text-emerald-300" : "text-white/35")}
+          className={cn("btn btn-ghost btn-sm", dub ? "text-emerald-300" : "text-white/60")}
           aria-pressed={dub}
+          title={dub ? "បិទសំឡេងខ្មែរ (M)" : "បើកសំឡេងខ្មែរ (M)"}
         >
           {dub ? <Volume2 size={14} /> : <VolumeX size={14} />}
           <span className="font-khmer">សំឡេងខ្មែរ {dub ? "បើក" : "បិទ"}</span>
         </button>
-        <span className="flex items-center gap-1.5 text-[12px] text-white/35">
+        <span className="flex items-center gap-1.5 text-xs text-white/60">
           <Languages size={13} />
           អក្សររត់ខ្មែរ
         </span>
-        <span className="flex items-center gap-1.5 text-[12px] text-white/35">
+        <span className="flex items-center gap-1.5 text-xs text-white/60">
           <VolumeX size={13} />
           សំឡេងដើមបិទ{backgroundAudioUrl ? " · រក្សាតន្ត្រី/បរិយាកាស" : ""}
         </span>
+        <label className="flex items-center gap-1.5 text-xs text-white/60">
+          <Volume2 size={13} />
+          <span className="font-khmer">សំឡេងខ្មែរ</span>
+          <input
+            aria-label="Dub volume"
+            type="range"
+            min="0"
+            max="100"
+            step="5"
+            value={Math.round(dubVolume * 100)}
+            disabled={!dub || mutedDub}
+            onChange={(event) => setDubVolume(Number(event.target.value) / 100)}
+            className="h-1.5 w-20 accent-emerald-300 disabled:opacity-30"
+          />
+          <span className="w-8 text-right tabular-nums">{Math.round(dubVolume * 100)}%</span>
+        </label>
+        {backgroundAudioUrl ? (
+          <label className="flex items-center gap-1.5 text-xs text-white/60">
+            <span className="font-khmer">តន្ត្រីផ្ទៃខាងក្រោយ</span>
+            <input
+              aria-label="Background music volume"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={Math.round(backgroundVolume * 100)}
+              disabled={mutedBackground}
+              onChange={(event) => setBackgroundVolume(Number(event.target.value) / 100)}
+              className="h-1.5 w-20 accent-emerald-300 disabled:opacity-30"
+            />
+            <span className="w-8 text-right tabular-nums">{Math.round(backgroundVolume * 100)}%</span>
+          </label>
+        ) : null}
         {selected ? (
           <button
             onClick={() => onSelect(selected.id)}
-            className="ml-auto text-[12px] text-white/35 transition hover:text-emerald-300"
+            className="ml-auto text-xs text-white/60 transition hover:text-emerald-300"
           >
             {formatTime(selected.start)} – {formatTime(selected.end)}
           </button>
@@ -426,7 +554,7 @@ function Caption({ segment, speaker, design }: { segment: Segment; speaker?: Spe
   return (
     <div className={cn("pointer-events-none absolute inset-x-0 z-10 flex justify-center px-4", design.captionPosition === "top" ? "top-3" : "bottom-3")}>
       <div className="max-w-[92%] rounded-xl bg-black/75 px-4 py-2.5 text-center shadow-[0_10px_40px_rgba(0,0,0,0.65)] backdrop-blur-sm">
-        <div className="mb-1 flex items-center justify-center gap-2 text-[11px] text-white/45">
+        <div className="mb-1 flex items-center justify-center gap-2 text-xs text-white/60">
           {speaker ? (
             <>
               <span className="h-1.5 w-1.5 rounded-full" style={{ background: speaker.color }} />
@@ -435,7 +563,7 @@ function Caption({ segment, speaker, design }: { segment: Segment; speaker?: Spe
           ) : null}
           <span className="tabular-nums">{formatTime(segment.start, true)}</span>
         </div>
-        <div className="font-khmer leading-[1.7]" style={{ fontFamily: `"${design.captionFont}", var(--font-khmer)`, fontSize: `clamp(12px, ${design.captionSize / 12}vw, ${design.captionSize}px)`, color: design.captionColor }}>{text}</div>
+        <div className="font-khmer leading-[1.7]" style={{ fontFamily: `"${design.captionFont}", var(--font-khmer)`, fontSize: `clamp(14px, ${design.captionSize / 12}vw, ${design.captionSize}px)`, color: design.captionColor }}>{text}</div>
       </div>
     </div>
   );

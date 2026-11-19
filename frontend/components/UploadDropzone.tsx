@@ -3,6 +3,29 @@
 import { useRef, useState } from "react";
 import { FileVideo2, HardDrive, UploadCloud, X } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
+import { useToast } from "@/components/ToastProvider";
+
+export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2GB
+const ALLOWED_EXTENSIONS = ["mp4", "mov", "mkv", "mp3", "m4a", "flv"];
+
+export function isSupportedUploadFile(file: File): boolean {
+  const ext = file.name.split(".").pop()?.toLowerCase() || "";
+  return (
+    ALLOWED_EXTENSIONS.includes(ext) ||
+    file.type.startsWith("video/") ||
+    file.type.startsWith("audio/")
+  );
+}
+
+export function validateUploadFile(file: File): string | null {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return "ឯកសារធំពេក។ ទំហំអតិបរមា 2GB។";
+  }
+  if (!isSupportedUploadFile(file)) {
+    return "ប្រភេទឯកសារមិនគាំទ្រ។ សូមជ្រើស MP4, MOV, MKV, MP3, M4A ឬ FLV។";
+  }
+  return null;
+}
 
 export function UploadDropzone({
   file,
@@ -13,6 +36,8 @@ export function UploadDropzone({
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const { toast } = useToast();
 
   const openPicker = () => {
     if (!inputRef.current) return;
@@ -22,7 +47,17 @@ export function UploadDropzone({
   };
 
   const pick = (next: File | null) => {
-    if (!next) return onFile(null);
+    if (!next) {
+      setError(null);
+      return onFile(null);
+    }
+    const problem = validateUploadFile(next);
+    if (problem) {
+      setError(problem);
+      toast("error", problem, "ឯកសារមិនត្រឹមត្រូវ");
+      return;
+    }
+    setError(null);
     onFile(next);
   };
 
@@ -140,6 +175,11 @@ export function UploadDropzone({
           Max 2GB
         </span>
       </div>
+      {error && (
+        <p role="alert" className="mt-2 font-khmer text-[12px] leading-relaxed text-rose-200/85">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

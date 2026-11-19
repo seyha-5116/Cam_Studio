@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import json
 import re
-import subprocess
-import threading
 from pathlib import Path
 
 import config
@@ -44,15 +41,6 @@ def classify_non_dialogue(
     if repeat_count >= 3 and len(clean) < 20:
         return "repeated"
     return None
-
-
-def _slice(ffmpeg: str, src: Path, dst: Path, start: float, duration: float) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [ffmpeg, "-y", "-ss", str(start), "-t", str(duration), "-i", str(src), "-c", "copy", str(dst)],
-        capture_output=True,
-        timeout=600,
-    )
 
 
 def chunks_in_range(chunks: list[dict], limit: float) -> list[dict]:
@@ -108,7 +96,6 @@ async def run(project: dict, report: Reporter) -> None:
             "សូមដំឡើង `pip install faster-whisper` ឬកំណត់ DEMO=1 សម្រាប់ទិន្នន័យសាកល្បង។"
         )
 
-    ffmpeg = media.ensure_ffmpeg()
     duration = float(project.get("duration") or 0)
     if duration <= 0:
         raise RuntimeError("រយៈពេលវីដេអូមិនត្រឹមត្រូវ។")
@@ -139,6 +126,20 @@ async def run(project: dict, report: Reporter) -> None:
     total = len(chunks)
     done = 0
 
+    # Warm the (cached) Whisper model once, outside any chunk timeout, so the
+    # first chunk does not pay the model load inside its STT_TIMEOUT window.
+    # get_model() caches by size/device/compute; later chunks reuse it.
+    await asyncio.to_thread(
+        stt_provider.get_model,
+        settings.get("stt_model"),
+        settings.get("stt_device"),
+        settings.get("stt_compute"),
+    )
+
+    # Transcribe pending chunks with bounded parallelism (2 concurrent).
+    # The old per-chunk threading progress callback assumed a single
+    # in-flight chunk, so progress now advances per completed chunk.
+    pending: list[dict] = []
     for chunk in chunks:
         idx = chunk["idx"]
         out_json = chunk_dir / f"chunk_{idx:04d}.json"
@@ -147,63 +148,66 @@ async def run(project: dict, report: Reporter) -> None:
                 cached_rows = json.loads(out_json.read_text(encoding="utf-8"))
                 if isinstance(cached_rows, list):
                     done += 1
-                    await report(done / total * 100)
+                    await report(
+                        done / total * 100,
+                        items_done=done,
+                        items_total=total,
+                        substage="stt_chunk",
+                    )
                     continue
             except (OSError, json.JSONDecodeError):
                 # A prior interrupted write must not poison every resume.
                 pass
             db.update_chunk(pid, idx, status="pending", stt_status="pending", error=None)
+        pending.append(chunk)
 
-        db.update_chunk(pid, idx, status="running", stt_status="running", error=None)
-        audio_path = chunk_dir / f"chunk_{idx:04d}.wav"
-        if not audio_path.exists():
-            _slice(ffmpeg, full_audio, audio_path, float(chunk["start"]), float(chunk["end"]) - float(chunk["start"]))
-        try:
-            loop = asyncio.get_running_loop()
-            completed_chunks = done
-            last_reported = 0.0
-            progress_active = threading.Event()
-            progress_active.set()
+    semaphore = asyncio.Semaphore(2)
+    progress_lock = asyncio.Lock()
 
-            async def persist_chunk_progress(stage_pct: float) -> None:
-                if progress_active.is_set():
-                    await report(stage_pct)
-
-            def report_chunk_progress(pct: float) -> None:
-                nonlocal last_reported
-                if not progress_active.is_set() or pct <= last_reported:
-                    return
-                last_reported = pct
-                stage_pct = (completed_chunks + pct / 100) / total * 100
-                future: concurrent.futures.Future = asyncio.run_coroutine_threadsafe(
-                    persist_chunk_progress(stage_pct), loop
-                )
-                try:
-                    future.result()
-                except concurrent.futures.CancelledError:
-                    return
-
+    async def _transcribe_chunk(chunk: dict) -> None:
+        nonlocal done
+        idx = chunk["idx"]
+        out_json = chunk_dir / f"chunk_{idx:04d}.json"
+        async with semaphore:
+            db.update_chunk(pid, idx, status="running", stt_status="running", error=None)
             try:
-                rows = await asyncio.to_thread(
-                    stt_provider.transcribe,
-                    audio_path,
-                    language=language,
-                    size=settings.get("stt_model"),
-                    device=settings.get("stt_device"),
-                    compute=settings.get("stt_compute"),
-                    progress=report_chunk_progress,
+                # Decode the window straight from full.wav: no per-chunk WAV
+                # file, no slice + second-decode round-trip per chunk.
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        stt_provider.transcribe_window,
+                        full_audio,
+                        start=float(chunk["start"]),
+                        duration=float(chunk["end"]) - float(chunk["start"]),
+                        language=language,
+                        size=settings.get("stt_model"),
+                        device=settings.get("stt_device"),
+                        compute=settings.get("stt_compute"),
+                    ),
+                    timeout=config.STT_TIMEOUT_SECONDS,
                 )
-            finally:
-                progress_active.clear()
+            except asyncio.TimeoutError as exc:
+                db.update_chunk(pid, idx, status="error", stt_status="error", error="timeout")
+                raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: timeout លើស {config.STT_TIMEOUT_SECONDS} វិនាទី") from exc
+            except Exception as exc:
+                db.update_chunk(pid, idx, status="error", stt_status="error", error=str(exc))
+                raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: {exc}") from exc
             temporary_json = out_json.with_suffix(".json.tmp")
             temporary_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
             temporary_json.replace(out_json)
-            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path=audio_path.name)
-        except Exception as exc:
-            db.update_chunk(pid, idx, status="error", stt_status="error", error=str(exc))
-            raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: {exc}") from exc
-        done += 1
-        await report(done / total * 100)
+            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path="full.wav")
+        async with progress_lock:
+            done += 1
+            await report(
+                done / total * 100,
+                items_done=done,
+                items_total=total,
+                substage="stt_chunk",
+            )
+
+    # gather() without return_exceptions: the first chunk failure fails the
+    # stage (as before); already-finished chunks stay cached for resume.
+    await asyncio.gather(*(_transcribe_chunk(chunk) for chunk in pending))
 
     per_chunk: list[tuple[dict, list[dict]]] = []
     for chunk in chunks:

@@ -5,23 +5,26 @@ import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
-  ArrowRight,
   BookOpen,
   Check,
+  ChevronLeft,
   Download,
   Loader2,
   Lock,
+  Pause,
+  Play,
   Plus,
   Search,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
   Sparkles,
   Trash2,
   TriangleAlert,
   Wand2,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
-import { PageHeader } from "@/components/PageHeader";
-import { StoryTitleCard } from "@/components/StoryTitleCard";
-import { StepRail } from "@/components/StepRail";
 import { Modal } from "@/components/Modal";
 import { EmptyState } from "@/components/EmptyState";
 import { SegmentList } from "@/components/editor/SegmentList";
@@ -69,8 +72,16 @@ export default function EditorPage() {
   const [refiningId, setRefiningId] = useState<number | null>(null);
   const [regenId, setRegenId] = useState<number | null>(null);
   const [seek, setSeek] = useState<{ time: number; nonce: number } | null>(null);
+  const [videoTime, setVideoTime] = useState(0);
+  const videoTimeRef = useRef(0);
+  const [playbackCommand, setPlaybackCommand] = useState<{ action: "toggle-play" | "toggle-dub"; nonce: number } | null>(null);
   const [verifying, setVerifying] = useState(false);
   const issuesOnly = searchParams.get("issues") === "1";
+  const [leftTab, setLeftTab] = useState<"segments" | "captions">("segments");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [muted, setMuted] = useState({ dub: false, background: false, captions: false });
+  const [solo, setSolo] = useState({ dub: false, background: false, captions: false });
 
   const timers = useRef<Record<number, number>>({});
   const pendingEdits = useRef<Record<number, string>>({});
@@ -136,7 +147,7 @@ export default function EditorPage() {
     setDesign(readEditorDesign(id));
   }, [id]);
 
-  const updateDesign = (patch: Partial<EditorDesign>) => {
+  const updateDesign = useCallback((patch: Partial<EditorDesign>) => {
     setDesign((current) => {
       const next = { ...current, ...patch };
       designRef.current = next;
@@ -147,7 +158,7 @@ export default function EditorPage() {
       }, 140);
       return next;
     });
-  };
+  }, [id]);
 
   useEffect(() => () => {
     if (designSaveTimer.current !== null) window.clearTimeout(designSaveTimer.current);
@@ -215,11 +226,56 @@ export default function EditorPage() {
     }
   }, [issuesOnly, filteredSegments, selectedId, select]);
 
-  const selectAndSeek = (segmentId: number) => {
+  const selectAndSeek = useCallback((segmentId: number) => {
     select(segmentId);
     const segment = segments.find((item) => item.id === segmentId);
     if (segment) setSeek({ time: segment.start, nonce: Date.now() });
-  };
+  }, [select, segments]);
+
+  const duration = project?.duration || (segments.length ? Math.max(...segments.map((segment) => segment.end)) : 0);
+
+  const goToPrevSegment = useCallback(() => {
+    if (!filteredSegments.length) return;
+    const index = filteredSegments.findIndex((segment) => segment.id === selectedId);
+    const target = index <= 0 ? filteredSegments[0] : filteredSegments[index - 1];
+    if (target) selectAndSeek(target.id);
+  }, [filteredSegments, selectedId, selectAndSeek]);
+
+  const goToNextSegment = useCallback(() => {
+    if (!filteredSegments.length) return;
+    const index = filteredSegments.findIndex((segment) => segment.id === selectedId);
+    const target = index < 0 ? filteredSegments[0] : filteredSegments[Math.min(filteredSegments.length - 1, index + 1)];
+    if (target) selectAndSeek(target.id);
+  }, [filteredSegments, selectedId, selectAndSeek]);
+
+  const togglePlay = useCallback(() => {
+    setPlaybackCommand({ action: "toggle-play", nonce: Date.now() });
+    setIsPlaying((value) => !value);
+  }, []);
+
+  const handleToggleMute = useCallback((track: "dub" | "background" | "captions") => {
+    setMuted((current) => ({ ...current, [track]: !current[track] }));
+  }, []);
+
+  const handleToggleSolo = useCallback((track: "dub" | "background" | "captions") => {
+    setSolo((current) => ({ ...current, [track]: !current[track] }));
+  }, []);
+
+  // Solo rule: when any track is soloed, every non-soloed track is silenced.
+  const anySolo = solo.dub || solo.background || solo.captions;
+  const effectiveMutedDub = muted.dub || (anySolo && !solo.dub);
+  const effectiveMutedBackground = muted.background || (anySolo && !solo.background);
+  const effectiveCaptionsHidden = muted.captions || (anySolo && !solo.captions);
+
+  const handleVideoTimeUpdate = useCallback((time: number) => {
+    videoTimeRef.current = time;
+    setVideoTime(time);
+  }, []);
+
+  // Credit-studio preview: seek the stage video to the credit start.
+  const handlePreviewEffect = useCallback((start: number) => {
+    setSeek({ time: start, nonce: Date.now() });
+  }, []);
 
   const runVerify = async () => {
     setVerifying(true);
@@ -239,7 +295,7 @@ export default function EditorPage() {
     }
   };
 
-  const handleTextChange = (segmentId: number, text: string) => {
+  const handleTextChange = useCallback((segmentId: number, text: string) => {
     patchLocal(segmentId, {
       text_km_final: text,
       tts_path: null,
@@ -257,7 +313,7 @@ export default function EditorPage() {
           toast("error", err instanceof Error ? err.message : "មិនអាចរក្សាទុកអត្ថបទបានទេ")
         );
     }, 650);
-  };
+  }, [patchLocal, persistText, toast]);
 
   const openExport = async () => {
     setPreparingExport(true);
@@ -274,7 +330,7 @@ export default function EditorPage() {
     }
   };
 
-  const handleRefine = async (segment: Segment) => {
+  const handleRefine = useCallback(async (segment: Segment) => {
     if (segment.locked) {
       toast("info", "ប្រយោគនេះត្រូវបានចាក់សោ — សូមដោះសោជាមុនសិន");
       return;
@@ -288,9 +344,9 @@ export default function EditorPage() {
     } finally {
       setRefiningId(null);
     }
-  };
+  }, [toast]);
 
-  const handleRegen = async (segment: Segment) => {
+  const handleRegen = useCallback(async (segment: Segment) => {
     if (segment.locked) {
       toast("info", "ប្រយោគនេះត្រូវបានចាក់សោ");
       return;
@@ -305,9 +361,9 @@ export default function EditorPage() {
     } finally {
       setRegenId(null);
     }
-  };
+  }, [flushPendingEdits, toast]);
 
-  const handleToggleLock = async (segment: Segment) => {
+  const handleToggleLock = useCallback(async (segment: Segment) => {
     try {
       await useEditorStore.getState().persistSegment(segment.id, { locked: !segment.locked });
       toast(
@@ -318,15 +374,15 @@ export default function EditorPage() {
     } catch (err) {
       toast("error", err instanceof Error ? err.message : "មិនអាចផ្លាស់ប្តូរស្ថានភាពបានទេ");
     }
-  };
+  }, [toast]);
 
-  const handleSpeakerChange = async (segment: Segment, speakerId: string) => {
+  const handleSpeakerChange = useCallback(async (segment: Segment, speakerId: string) => {
     try {
       await useEditorStore.getState().persistSegment(segment.id, { speaker_id: speakerId });
     } catch (err) {
       toast("error", err instanceof Error ? err.message : "មិនអាចប្តូរតួអង្គបានទេ");
     }
-  };
+  }, [toast]);
 
   const runRefineAll = async () => {
     setBulkBusy(true);
@@ -360,28 +416,58 @@ export default function EditorPage() {
     }
   };
 
+  // Latest state for the keydown listener, so it subscribes once.
+  const keyStateRef = useRef({ filteredSegments, selectedId, selected, selectAndSeek, handleRefine });
+  keyStateRef.current = { filteredSegments, selectedId, selected, selectAndSeek, handleRefine };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
-      if (!filteredSegments.length) return;
-      const index = filteredSegments.findIndex((segment) => segment.id === selectedId);
+      // Space: play/pause video (skip when focus is on a button/link).
+      if (event.key === " ") {
+        if (target && ["BUTTON", "A"].includes(target.tagName)) return;
+        event.preventDefault();
+        setPlaybackCommand({ action: "toggle-play", nonce: Date.now() });
+        setIsPlaying((value) => !value);
+        return;
+      }
+      // J / L: seek back / forward 10 seconds.
+      if (event.key === "j" || event.key === "J") {
+        event.preventDefault();
+        setSeek({ time: Math.max(0, videoTimeRef.current - 10), nonce: Date.now() });
+        return;
+      }
+      if (event.key === "l" || event.key === "L") {
+        event.preventDefault();
+        setSeek({ time: videoTimeRef.current + 10, nonce: Date.now() });
+        return;
+      }
+      // M: mute / unmute the Khmer dub track (page-level track mute).
+      if (event.key === "m" || event.key === "M") {
+        event.preventDefault();
+        setMuted((current) => ({ ...current, dub: !current.dub }));
+        return;
+      }
+      const { filteredSegments: list, selectedId: currentId, selected: current, selectAndSeek: goTo, handleRefine: refine } = keyStateRef.current;
+      if (!list.length) return;
+      const index = list.findIndex((segment) => segment.id === currentId);
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        const next = filteredSegments[Math.min(filteredSegments.length - 1, index + 1)];
-        if (next) selectAndSeek(next.id);
+        const next = list[Math.min(list.length - 1, index + 1)];
+        if (next) goTo(next.id);
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        const prev = filteredSegments[Math.max(0, index - 1)];
-        if (prev) selectAndSeek(prev.id);
-      } else if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && selected) {
+        const prev = list[Math.max(0, index - 1)];
+        if (prev) goTo(prev.id);
+      } else if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && current) {
         event.preventDefault();
-        handleRefine(selected);
+        refine(current);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }); // re-bind with latest state
+  }, []);
 
   if (loading && !payload) {
     return (
@@ -418,121 +504,282 @@ export default function EditorPage() {
   const justSaved = lastSavedAt && now - lastSavedAt < 5000;
 
   return (
-    <div className="page-enter">
-      <StepRail active={3} />
+    <div className="flex h-screen flex-col overflow-hidden page-enter">
+      <header className="flex h-12 shrink-0 items-center gap-3 overflow-hidden border-b border-white/[0.06] bg-black/30 px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Link
+            href="/projects"
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white"
+            aria-label="ត្រឡប់ទៅគម្រោង"
+            title="ត្រឡប់ទៅគម្រោង"
+          >
+            <ChevronLeft size={16} />
+          </Link>
+          <h1
+            className="font-khmer min-w-0 max-w-[10rem] truncate text-sm font-semibold text-white/85 sm:max-w-xs"
+            title={project?.story_title || project?.title || "Editor"}
+          >
+            {project?.story_title || project?.title || "Editor"}
+          </h1>
+          <span className="hidden shrink-0 items-center gap-1.5 text-xs text-white/60 lg:flex">
+            {savingCount > 0 ? (
+              <>
+                <Loader2 size={11} className="animate-spin text-cyan-300" />
+                កំពុងរក្សាទុក…
+              </>
+            ) : justSaved ? (
+              <>
+                <Check size={11} className="text-emerald-400" />
+                បានរក្សាទុកស្វ័យប្រវត្តិ
+              </>
+            ) : (
+              <>
+                <span className="dot text-emerald-400/70" />
+                រក្សាទុកស្វ័យប្រវត្តិ
+              </>
+            )}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            onClick={goToPrevSegment}
+            className="grid h-8 w-8 place-items-center rounded-lg text-white/70 transition hover:bg-white/[0.06] hover:text-white"
+            aria-label="ប្រយោគមុន"
+            title="ប្រយោគមុន"
+          >
+            <SkipBack size={15} />
+          </button>
+          <button
+            onClick={togglePlay}
+            className="grid h-8 w-8 place-items-center rounded-full bg-white text-black transition hover:bg-white/85"
+            aria-label={isPlaying ? "ផ្អាក" : "លេង"}
+            title={isPlaying ? "ផ្អាក (Space)" : "លេង (Space)"}
+          >
+            {isPlaying ? <Pause size={15} /> : <Play size={15} className="translate-x-[1px]" />}
+          </button>
+          <button
+            onClick={goToNextSegment}
+            className="grid h-8 w-8 place-items-center rounded-lg text-white/70 transition hover:bg-white/[0.06] hover:text-white"
+            aria-label="ប្រយោគបន្ទាប់"
+            title="ប្រយោគបន្ទាប់"
+          >
+            <SkipForward size={15} />
+          </button>
+          <span className="ml-1 text-xs tabular-nums text-white/60">
+            {formatTime(videoTime)} / {formatTime(duration)}
+          </span>
+        </div>
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+          <button
+            onClick={runVerify}
+            disabled={verifying}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+            aria-label="ផ្ទៀងផ្ទាត់"
+            title="ផ្ទៀងផ្ទាត់"
+          >
+            {verifying ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+          </button>
+          <button
+            onClick={openGlossary}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white"
+            aria-label="វចនានុក្រម"
+            title="វចនានុក្រម"
+          >
+            <BookOpen size={14} />
+          </button>
+          <span className="mx-1 h-5 w-px shrink-0 bg-white/10" aria-hidden="true" />
+          <button
+            onClick={() => setZoom((value) => Math.max(0.5, +(value - 0.25).toFixed(2)))}
+            disabled={zoom <= 0.5}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-25"
+            aria-label="Zoom timeline out"
+            title="Zoom timeline out"
+          >
+            <ZoomOut size={14} />
+          </button>
+          <span className="w-10 shrink-0 text-center text-xs tabular-nums text-white/60">{Number(zoom.toFixed(2))}×</span>
+          <button
+            onClick={() => setZoom((value) => Math.min(4, +(value + 0.25).toFixed(2)))}
+            disabled={zoom >= 4}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-25"
+            aria-label="Zoom timeline in"
+            title="Zoom timeline in"
+          >
+            <ZoomIn size={14} />
+          </button>
+          <button onClick={() => setRefineAllOpen(true)} className="btn btn-soft btn-sm ml-1 shrink-0">
+            <Wand2 size={13} />
+            <span className="font-khmer hidden lg:inline">Refine ទាំងអស់</span>
+          </button>
+          <button
+            onClick={openExport}
+            disabled={preparingExport}
+            className="btn btn-primary btn-sm shrink-0 disabled:cursor-wait disabled:opacity-70"
+          >
+            {preparingExport ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Download size={14} />
+            )}
+            <span className="font-khmer">{preparingExport ? "កំពុងរក្សាទុក…" : "នាំចេញ"}</span>
+          </button>
+        </div>
+      </header>
 
-      <PageHeader
-        eyebrow="កែសម្រួល"
-        title={project?.story_title || project?.title || "Editor"}
-        description="កែអត្ថបទខ្មែរ Refine តាមរចនាប័ទ្ម និងបង្កើតសំឡេងឡើងវិញតាមប្រយោគ — ដោយស្វ័យប្រវត្តិរក្សាទុក។"
-        actions={
-          <>
-            <Link href={`/projects/${id}/casting`} className="btn btn-ghost btn-sm">
-              <ArrowLeft size={13} />
-              <span className="font-khmer">សំឡេងតួអង្គ</span>
-            </Link>
-            <button onClick={openGlossary} className="btn btn-ghost btn-sm">
-              <BookOpen size={13} />
-              <span className="font-khmer">វចនានុក្រម</span>
-            </button>
-            <button onClick={runVerify} disabled={verifying} className="btn btn-ghost btn-sm">
-              {verifying ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
-              <span className="font-khmer">ផ្ទៀងផ្ទាត់</span>
+      <div className="grid min-h-0 flex-1 grid-cols-[20rem_minmax(0,1fr)_20rem]">
+        <aside className="editor-panel flex min-h-0 min-w-0 flex-col border-r border-white/[0.06]">
+          <div className="editor-panel-header flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-2 py-2" role="tablist" aria-label="ផ្ទាំងកម្មវិធីនិពន្ធ">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "segments"}
+              onClick={() => setLeftTab("segments")}
+              className={cn("editor-tab", leftTab === "segments" && "editor-tab-active")}
+            >
+              <span className="font-khmer">ប្រយោគ</span> / Segments
             </button>
             <button
-              onClick={openExport}
-              disabled={preparingExport}
-              className="btn btn-primary btn-sm disabled:cursor-wait disabled:opacity-70"
+              type="button"
+              role="tab"
+              aria-selected={leftTab === "captions"}
+              onClick={() => setLeftTab("captions")}
+              className={cn("editor-tab", leftTab === "captions" && "editor-tab-active")}
             >
-              {preparingExport ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Download size={14} />
-              )}
-              <span className="font-khmer">{preparingExport ? "កំពុងរក្សាទុក…" : "នាំចេញ"}</span>
+              <span className="font-khmer">អត្ថបទ</span> / Captions
             </button>
-          </>
-        }
-      />
-
-      {payload?.project && <StoryTitleCard project={payload.project} />}
-
-      <div className="mb-5 flex flex-wrap items-center gap-2">
-        <span className="chip chip-jade">{segments.length} ប្រយោគ</span>
-        <span className="chip">{speakers.length} តួអង្គ</span>
-        <span className="chip chip-aqua">
-          <Check size={10} /> {refinedCount} កែរួច
-        </span>
-        {lockedCount > 0 && (
-          <span className="chip chip-gold">
-            <Lock size={10} /> {lockedCount} ចាក់សោ
-          </span>
-        )}
-        <span className="ml-auto flex items-center gap-1.5 text-[11.5px] text-white/30">
-          {savingCount > 0 ? (
+          </div>
+          {leftTab === "segments" ? (
             <>
-              <Loader2 size={11} className="animate-spin text-cyan-300" />
-              កំពុងរក្សាទុក…
-            </>
-          ) : justSaved ? (
-            <>
-              <Check size={11} className="text-emerald-400" />
-              បានរក្សាទុកស្វ័យប្រវត្តិ
+              <div className="shrink-0 space-y-2 border-b border-white/[0.06] p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="chip chip-jade">{segments.length} ប្រយោគ</span>
+                  <span className="chip">{speakers.length} តួអង្គ</span>
+                  <span className="chip chip-aqua">
+                    <Check size={10} /> {refinedCount} កែរួច
+                  </span>
+                  {lockedCount > 0 && (
+                    <span className="chip chip-gold">
+                      <Lock size={10} /> {lockedCount} ចាក់សោ
+                    </span>
+                  )}
+                </div>
+                <div className="relative">
+                  <Search
+                    size={13}
+                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-white/60"
+                  />
+                  <input
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    placeholder="ស្វែងរកអត្ថបទ…"
+                    aria-label="ស្វែងរកអត្ថបទ"
+                    className="input py-2 pl-8 text-xs"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={speakerFilter}
+                    onChange={(event) => setSpeakerFilter(event.target.value)}
+                    aria-label="ត្រងតាមតួអង្គ"
+                    className="select min-w-0 flex-1 py-2 text-xs"
+                  >
+                    <option value="all">តួអង្គទាំងអស់</option>
+                    {speakers.map((speaker) => (
+                      <option key={speaker.id} value={speaker.id}>
+                        {speaker.label}
+                      </option>
+                    ))}
+                  </select>
+                  {issuesOnly && (
+                    <button onClick={() => router.replace(`/projects/${id}/editor`)} className="btn btn-soft btn-sm shrink-0">
+                      បង្ហាញទាំងអស់
+                    </button>
+                  )}
+                </div>
+                <div className="text-xs text-white/60">
+                  {filteredSegments.length} / {segments.length} ប្រយោគ
+                  {issuesOnly ? ` · សញ្ញា ${filteredSegments.length}` : ""}
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                <SegmentList
+                  segments={filteredSegments}
+                  speakers={speakers}
+                  selectedId={selectedId}
+                  saveStates={saveStates}
+                  flags={flags}
+                  onSelect={selectAndSeek}
+                  onTextChange={handleTextChange}
+                  onRefine={handleRefine}
+                  onRegen={handleRegen}
+                  onToggleLock={handleToggleLock}
+                  onSpeakerChange={handleSpeakerChange}
+                />
+              </div>
             </>
           ) : (
-            <>
-              <span className="dot text-emerald-400/70" />
-              រក្សាទុកស្វ័យប្រវត្តិ
-            </>
+            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              {/* CaptionBranding already renders CreditOverlayStudio inside its
+                  own panel — rendering CreditOverlayStudio a second time here
+                  would duplicate the studio (separate undo stacks, same design). */}
+              <CaptionBranding projectId={id} design={design} onChange={updateDesign} onPreviewEffect={handlePreviewEffect} />
+            </div>
           )}
-        </span>
-      </div>
+        </aside>
 
-      <CaptionBranding projectId={id} design={design} onChange={updateDesign} />
+        <main className="flex min-h-0 min-w-0 items-start justify-center overflow-y-auto bg-zinc-950 p-4">
+          <div className="w-full max-w-3xl">
+            <VideoStage
+              videoUrl={project?.video_url}
+              backgroundAudioUrl={project?.background_audio_url}
+              poster={project?.thumbnail_url}
+              segments={segments}
+              speakers={speakers}
+              selectedId={selectedId}
+              seek={seek}
+              onSelect={selectAndSeek}
+              design={design}
+              onDesignChange={updateDesign}
+              onTimeUpdate={handleVideoTimeUpdate}
+              playbackCommand={playbackCommand}
+              mutedDub={effectiveMutedDub}
+              mutedBackground={effectiveMutedBackground}
+              showCaptions={!effectiveCaptionsHidden}
+            />
+          </div>
+        </main>
 
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.65fr)_minmax(320px,0.72fr)] 2xl:gap-5">
-        <VideoStage
-          videoUrl={project?.video_url}
-          backgroundAudioUrl={project?.background_audio_url}
-          poster={project?.thumbnail_url}
-          segments={segments}
-          speakers={speakers}
-          selectedId={selectedId}
-          seek={seek}
-          onSelect={selectAndSeek}
-          design={design}
-          onDesignChange={updateDesign}
-        />
-        <Inspector
-          segment={selected}
-          speakers={speakers}
-          refineMode={refineMode}
-          onRefineMode={setRefineMode}
-          onRefine={handleRefine}
-          onRefineAllClick={() => setRefineAllOpen(true)}
-          onRegen={handleRegen}
-          onToggleLock={handleToggleLock}
-          onSpeakerChange={handleSpeakerChange}
-          onTextChange={handleTextChange}
-          glossaryCount={payload.glossary.length}
-          onOpenGlossary={openGlossary}
-          projectId={id}
-        />
-      </div>
-
-      <div className="mt-4">
-        <Timeline
-          segments={segments}
-          speakers={speakers}
-          selectedId={selectedId}
-          waveform={project?.waveform}
-          onSelect={selectAndSeek}
-          onSeek={(time) => setSeek({ time, nonce: Date.now() })}
-        />
+        <aside className="editor-panel flex min-h-0 min-w-0 flex-col border-l border-white/[0.06]">
+          <div className="editor-panel-header flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2.5">
+            <h2 className="text-sm font-semibold text-white/85">Inspector</h2>
+            {selected && (
+              <span className="text-xs tabular-nums text-white/60">
+                #{selected.idx + 1} · {formatTime(selected.start, true)} – {formatTime(selected.end, true)}
+              </span>
+            )}
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            <Inspector
+              segment={selected}
+              speakers={speakers}
+              refineMode={refineMode}
+              onRefineMode={setRefineMode}
+              onRefine={handleRefine}
+              onRefineAllClick={() => setRefineAllOpen(true)}
+              onRegen={handleRegen}
+              onToggleLock={handleToggleLock}
+              onSpeakerChange={handleSpeakerChange}
+              onTextChange={handleTextChange}
+              glossaryCount={payload.glossary.length}
+              onOpenGlossary={openGlossary}
+              projectId={id}
+            />
+          </div>
+        </aside>
       </div>
 
       {(coverage < 1 || flags.length > 0) && segments.length > 0 && (
-        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] px-4 py-2.5 text-[12px] text-amber-100/80">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-amber-400/20 bg-amber-400/[0.05] px-4 py-2 text-sm text-amber-100/90">
           <TriangleAlert size={14} />
           <span className="font-khmer">
             គុណភាពបកប្រែ {(coverage * 100).toFixed(1)}% · សញ្ញាត្រូវពិនិត្យ {flags.length}
@@ -543,89 +790,31 @@ export default function EditorPage() {
         </div>
       )}
 
-      <div className="mt-5 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
-          <Search
-            size={13}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-white/30"
+      <section className="flex h-72 shrink-0 flex-col border-t border-white/[0.06] bg-black/20">
+        <p className="shrink-0 px-4 pt-2 text-xs text-white/60">
+          Space ឈប់/លេង · J/L ±10s · M បិទសំឡេង · ↑/↓ ជ្រើសប្រយោគ · Ctrl+Enter Refine
+        </p>
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-2">
+          <Timeline
+            segments={segments}
+            speakers={speakers}
+            selectedId={selectedId}
+            selectedSegmentId={selectedId != null ? String(selectedId) : null}
+            waveform={project?.waveform}
+            onSelect={selectAndSeek}
+            onSelectSegment={(segmentId) => selectAndSeek(Number(segmentId))}
+            onSeek={(time) => setSeek({ time, nonce: Date.now() })}
+            currentTime={videoTime}
+            duration={duration}
+            zoom={zoom}
+            onZoomChange={setZoom}
+            muted={muted}
+            solo={solo}
+            onToggleMute={handleToggleMute}
+            onToggleSolo={handleToggleSolo}
           />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="ស្វែងរកអត្ថបទ…"
-            className="input py-2 pl-8 text-[12px]"
-          />
         </div>
-        <select
-          value={speakerFilter}
-          onChange={(event) => setSpeakerFilter(event.target.value)}
-          className="select w-auto min-w-[150px] py-2 text-[12px]"
-        >
-          <option value="all">តួអង្គទាំងអស់</option>
-          {speakers.map((speaker) => (
-            <option key={speaker.id} value={speaker.id}>
-              {speaker.label}
-            </option>
-          ))}
-        </select>
-        <span className="chip text-[11.5px]">
-          {issuesOnly ? `សញ្ញា ${filteredSegments.length}` : `${filteredSegments.length} / ${segments.length}`}
-        </span>
-        {issuesOnly && (
-          <button onClick={() => router.replace(`/projects/${id}/editor`)} className="btn btn-soft btn-sm">
-            បង្ហាញទាំងអស់
-          </button>
-        )}
-        <button onClick={() => setRefineAllOpen(true)} className="btn btn-soft btn-sm ml-auto">
-          <Wand2 size={13} />
-          <span className="font-khmer">Refine ទាំងអស់</span>
-        </button>
-      </div>
-
-      <div className="mt-4">
-        <SegmentList
-          segments={filteredSegments}
-          speakers={speakers}
-          selectedId={selectedId}
-          saveStates={saveStates}
-          flags={flags}
-          onSelect={selectAndSeek}
-          onTextChange={handleTextChange}
-          onRefine={handleRefine}
-          onRegen={handleRegen}
-          onToggleLock={handleToggleLock}
-          onSpeakerChange={handleSpeakerChange}
-        />
-      </div>
-
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.02] px-4 py-3">
-        <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-white/30">
-          <span className="kbd">↑</span>
-          <span className="kbd">↓</span>
-          <span className="font-khmer">ជ្រើសប្រយោគ</span>
-          <span className="kbd">Ctrl</span>
-          <span className="kbd">↵</span>
-          <span className="font-khmer">Refine</span>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-[11.5px] text-white/30">
-            {formatTime(project?.duration || 0)} · {segments.length} segments
-          </span>
-          <button
-            onClick={openExport}
-            disabled={preparingExport}
-            className="btn btn-primary btn-sm disabled:cursor-wait disabled:opacity-70"
-          >
-            <span className="font-khmer">{preparingExport ? "កំពុងរក្សាទុក…" : "បន្តទៅនាំចេញ"}</span>
-            {preparingExport ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <ArrowRight size={13} />
-            )}
-          </button>
-        </div>
-      </div>
-
+      </section>
       <Modal
         open={refineAllOpen}
         onClose={() => !bulkBusy && setRefineAllOpen(false)}
@@ -664,7 +853,7 @@ export default function EditorPage() {
               )}
             >
               <div className="flex items-center justify-between">
-                <span className="font-khmer text-[12px] font-medium text-white/80">{mode.label}</span>
+                <span className="font-khmer text-sm font-medium text-white/80">{mode.label}</span>
                 <span
                   className={cn(
                     "grid h-4 w-4 place-items-center rounded-full border",
@@ -676,16 +865,16 @@ export default function EditorPage() {
                   {bulkMode === mode.id && <Check size={9} strokeWidth={3} />}
                 </span>
               </div>
-              <div className="mt-1 text-[11px] text-white/35">
+              <div className="mt-1 text-xs text-white/60">
                 {mode.label_en}
               </div>
-              <p className="mt-1.5 font-khmer text-[12px] leading-relaxed text-white/35">
+              <p className="mt-1.5 font-khmer text-xs leading-relaxed text-white/60">
                 {mode.desc}
               </p>
             </button>
           ))}
         </div>
-        <div className="mt-3 flex items-center gap-2 rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2 text-[12px] text-white/35">
+        <div className="mt-3 flex items-center gap-2 rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2 text-xs text-white/60">
           <Lock size={12} className="text-gold-400" />
           <span className="font-khmer">
             {lockedCount} ប្រយោគចាក់សោនឹងមិនត្រូវបានកែប្រែទេ។
@@ -720,7 +909,7 @@ export default function EditorPage() {
         }
       >
         <div className="space-y-2">
-          <div className="grid grid-cols-[1fr_1fr_auto] gap-2 px-1 text-[11px] text-white/35">
+          <div className="grid grid-cols-[1fr_1fr_auto] gap-2 px-1 text-xs text-white/60">
             <span>ពាក្យដើម (ZH)</span>
             <span>បកប្រែ (KM)</span>
             <span />
@@ -737,7 +926,7 @@ export default function EditorPage() {
                   )
                 }
                 placeholder="公司"
-                className="input py-2 text-[12px]"
+                className="input py-2 text-xs"
               />
               <input
                 value={entry.translation}
@@ -749,13 +938,13 @@ export default function EditorPage() {
                   )
                 }
                 placeholder="ក្រុមហ៊ុន"
-                className="input py-2 font-khmer text-[12px]"
+                className="input py-2 font-khmer text-xs"
               />
               <button
                 onClick={() =>
                   setGlossaryDraft((current) => current.filter((_, i) => i !== index))
                 }
-                className="btn btn-ghost btn-icon btn-sm text-white/35 hover:text-rose-300"
+                className="btn btn-ghost btn-icon btn-sm text-white/60 hover:text-rose-300"
                 aria-label="លុបពាក្យ"
               >
                 <Trash2 size={13} />

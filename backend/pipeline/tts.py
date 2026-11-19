@@ -5,6 +5,7 @@ import asyncio
 import bisect
 import logging
 import random
+import re
 from pathlib import Path
 
 import config
@@ -15,10 +16,12 @@ from db import (
     get_settings,
     get_speakers,
     update_segment,
+    update_segments_batch,
     update_speaker,
 )
 from pipeline.base import Reporter, project_dir, tts_dir
 from providers import media, tts_edge
+from providers.tts_edge import TTSRateLimitError, TTSError
 from utils.audio import make_demo_tone
 
 PRESET_PARAMS = {
@@ -31,8 +34,36 @@ PRESET_PARAMS = {
 # Time-stretching preserves every syllable, so a line may be spoken faster but
 # is never rewritten, shortened, or cut off.
 MAX_STRETCH = 2.0
-TTS_CONCURRENCY = 4
+# Max Edge TTS segments synthesised concurrently (config.TTS_CONCURRENCY).
+# Edge rate-limits may force this back down via config, not by editing this file.
+TTS_CONCURRENCY = config.TTS_CONCURRENCY
+
+_EDGE_SEMS: dict[int, asyncio.Semaphore] = {}
+
+
+def _edge_sem() -> asyncio.Semaphore:
+    """Process-wide Edge TTS semaphore (one per event loop).
+
+    Bounds concurrent Edge network calls to config.TTS_CONCURRENCY. It is
+    acquired only around network synthesis inside synthesize_split — never
+    through ffprobe / FFmpeg normalisation — so local work never occupies a
+    network slot and the next segment can start sooner.
+    """
+    loop = asyncio.get_running_loop()
+    sem = _EDGE_SEMS.get(id(loop))
+    if sem is None:
+        sem = asyncio.Semaphore(config.TTS_CONCURRENCY)
+        _EDGE_SEMS[id(loop)] = sem
+    return sem
 TTS_MAX_ATTEMPTS = 5
+# Per-segment deadline: a single line must never hang the stage (the
+# previously observed 1:03:43 stall). Retries inside synthesize_one are cut
+# short by the wait_for() in worker().
+TTS_SEGMENT_TIMEOUT = 120.0
+# Retry backoff for transient Edge failures: exponential from a 5s base,
+# capped at 120s, plus jitter; a server Retry-After is honoured up to the cap.
+TTS_BACKOFF_BASE = 5.0
+TTS_BACKOFF_CAP = 120.0
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,14 +111,95 @@ def rel_path(project_id: str, path) -> str:
     return path.relative_to(root).as_posix()
 
 
-async def synthesize_one(
+def _retry_delay(attempt: int, retry_after: float | None) -> float:
+    """Exponential backoff (base 5s, cap 120s) honouring Retry-After, with jitter."""
+    delay = min(TTS_BACKOFF_CAP, TTS_BACKOFF_BASE * (2**attempt))
+    if retry_after is not None:
+        delay = max(delay, min(float(retry_after), TTS_BACKOFF_CAP))
+    return delay + random.uniform(0.0, 1.0)
+
+
+def _cancelled_projects() -> set[str]:
+    """The job runner's cancellation set, looked up lazily to avoid a cycle."""
+    try:
+        from jobs import CANCELLED
+
+        return CANCELLED
+    except Exception:
+        return set()
+
+
+async def _edge_attempts(
+    text: str,
+    voice: str,
+    mp3: Path,
+    rate: str,
+    pitch: str,
+    idx: int = -1,
+) -> tuple[bool, TTSError | None]:
+    """Edge synthesis attempts only (network, no probing/normalising).
+
+    Returns (ok, last_error). Retries transient failures with the P0
+    exponential backoff; permanent errors fail fast after one attempt.
+    """
+    last_error: TTSError | None = None
+    for attempt in range(TTS_MAX_ATTEMPTS):
+        ok = await tts_edge.synthesize(
+            text, voice, mp3, rate=rate, pitch=pitch
+        )
+        if ok:
+            return True, None
+        last_error = getattr(tts_edge, "last_error", None)
+        if last_error is not None and not last_error.retryable:
+            # Permanent error (bad voice/text): fail fast after 1 attempt.
+            LOGGER.warning(
+                "Edge TTS permanent failure for segment %s (%s); not retrying",
+                idx,
+                last_error.kind,
+            )
+            break
+        if attempt + 1 >= TTS_MAX_ATTEMPTS:
+            break
+        retry_after = last_error.retry_after if last_error is not None else None
+        await asyncio.sleep(_retry_delay(attempt, retry_after))
+    return False, last_error
+
+
+async def _normalize_result(
+    project_id: str,
+    mp3: Path,
+    wav: Path,
+    duration: float,
+) -> tuple[str | None, float | None]:
+    """Local normalisation (FFmpeg + ffprobe). Runs outside the TTS
+    semaphore so the next segment's network synthesis can start sooner."""
+    normalized = await asyncio.to_thread(media.normalize_speech, mp3, wav)
+    if normalized:
+        measured = await asyncio.to_thread(media.clip_duration, wav)
+        if measured and measured > 0:
+            try:
+                mp3.unlink()
+            except OSError:
+                pass
+            return rel_path(project_id, wav), measured
+    return rel_path(project_id, mp3), duration
+
+
+async def synthesize_split(
     project_id: str,
     segment: dict,
     voice: str,
     preset: str,
     settings: dict,
+    sem: asyncio.Semaphore | None = None,
 ) -> tuple[str | None, float | None]:
-    """Generate audio for one segment; return (media path, duration)."""
+    """Generate audio for one segment; return (media path, duration).
+
+    The semaphore is held ONLY around Edge network calls. ffprobe duration
+    checks and FFmpeg normalisation run outside it, so a slow local
+    transcode never blocks the next segment's synthesis. Pass ``sem=None``
+    for an uncontended call; synthesize_one passes the shared _edge_sem().
+    """
     text = (segment.get("text_km_final") or segment.get("text_km_draft") or "").strip()
     if not text:
         return None, None
@@ -97,41 +209,41 @@ async def synthesize_one(
     params = PRESET_PARAMS.get(preset, PRESET_PARAMS["adult"])
     slot = max(0.5, float(segment["end"]) - float(segment["start"]))
 
+    async def _guarded_attempts(rate: str) -> tuple[bool, TTSError | None]:
+        if sem is None:
+            return await _edge_attempts(text, voice, mp3, rate, params["pitch"], idx)
+        async with sem:
+            return await _edge_attempts(text, voice, mp3, rate, params["pitch"], idx)
+
     if provider == "edge" and tts_edge.available():
         mp3 = out_dir / f"seg_{idx}.mp3"
         duration: float | None = None
-        for attempt in range(TTS_MAX_ATTEMPTS):
-            ok = await tts_edge.synthesize(
-                text, voice, mp3, rate=params["rate"], pitch=params["pitch"]
-            )
-            if not ok:
-                if attempt + 1 < TTS_MAX_ATTEMPTS:
-                    delay = min(8.0, 1.0 * (2**attempt)) + random.uniform(0.0, 0.35)
-                    await asyncio.sleep(delay)
-                continue
+        last_error: TTSError | None = None
+        ok, last_error = await _guarded_attempts(params["rate"])
+        if ok:
             duration = await asyncio.to_thread(media.clip_duration, mp3)
             if duration and duration > slot * MAX_STRETCH:
                 faster = _faster_rate(params["rate"])
-                faster_ok = await tts_edge.synthesize(
-                    text, voice, mp3, rate=faster, pitch=params["pitch"]
-                )
+                faster_ok, faster_error = await _guarded_attempts(faster)
                 if faster_ok:
                     faster_duration = await asyncio.to_thread(media.clip_duration, mp3)
                     if faster_duration is not None:
                         duration = faster_duration
-            break
+                elif faster_error is not None:
+                    last_error = faster_error
+        if duration is None and isinstance(last_error, TTSRateLimitError):
+            # Quota exhaustion must pause the job (see jobs.py) instead of
+            # burning every segment's retries or failing the stage outright.
+            # The demo fallback below still applies when DEMO is enabled.
+            if not config.DEMO_ENABLED:
+                raise TTSRateLimitError(
+                    "Edge TTS rate limit exceeded while synthesising segment "
+                    f"{idx}",
+                    retry_after=last_error.retry_after,
+                )
         if duration is not None:
             wav = out_dir / f"seg_{idx}.wav"
-            normalized = await asyncio.to_thread(media.normalize_speech, mp3, wav)
-            if normalized:
-                measured = await asyncio.to_thread(media.clip_duration, wav)
-                if measured and measured > 0:
-                    try:
-                        mp3.unlink()
-                    except OSError:
-                        pass
-                    return rel_path(project_id, wav), measured
-            return rel_path(project_id, mp3), duration
+            return await _normalize_result(project_id, mp3, wav, duration)
 
     if not config.DEMO_ENABLED:
         raise RuntimeError(
@@ -144,9 +256,33 @@ async def synthesize_one(
     return rel_path(project_id, wav), slot
 
 
+async def synthesize_one(
+    project_id: str,
+    segment: dict,
+    voice: str,
+    preset: str,
+    settings: dict,
+) -> tuple[str | None, float | None]:
+    """Generate audio for one segment; return (media path, duration).
+
+    Backwards-compatible single-call API (preview endpoint / tests / the
+    stage worker): same behaviour as before, with Edge network calls bounded
+    by the process-wide semaphore inside synthesize_split.
+    """
+    return await synthesize_split(
+        project_id, segment, voice, preset, settings, _edge_sem()
+    )
+
+
 def _faster_rate(rate: str) -> str:
-    del rate
-    return "+50%"
+    """Derive the speed-up rate from the preset rate instead of a fixed value.
+
+    Adds 30 percentage points to the preset's rate (adult +0% -> +30%,
+    child +8% -> +38%, elder -6% -> +24%), capped at +100%.
+    """
+    match = re.match(r"\s*([+-]?\d+)\s*%", rate or "")
+    base = int(match.group(1)) if match else 0
+    return f"+{min(100, base + 30)}%"
 
 
 def _slot_duration(segment: dict) -> float:
@@ -194,10 +330,14 @@ async def run(project: dict, report: Reporter) -> None:
     unassigned = [
         segment for segment in segments if segment.get("speaker_id") not in speakers
     ]
+    # P0: an unassigned speaker must skip-and-flag just those segments, never
+    # fail the whole stage before any synthesis has run. They are flagged in
+    # the pending loop below (once state/total exist) and excluded from synthesis.
+    unassigned_ids = {segment["id"] for segment in unassigned}
     if unassigned:
-        raise RuntimeError(
-            f"{len(unassigned)} dialogue segments have no identified speaker. "
-            "Correct the speaker assignments before voice synthesis."
+        LOGGER.warning(
+            "Skipping voice synthesis for %d segment(s) with no identified speaker",
+            len(unassigned),
         )
     # Speakers often arrive with a voice but no explicit gender. The chosen
     # voice already implies one, so infer it instead of blocking the whole job.
@@ -231,11 +371,58 @@ async def run(project: dict, report: Reporter) -> None:
     overlong: list[dict] = []
     windows = segment_windows(segments)
     lock = asyncio.Lock()
-    sem = asyncio.Semaphore(TTS_CONCURRENCY)
     total = len(segments)
     pending = []
     project_root = project_dir(pid).parent.parent
+    # A rate-limit hit in any worker pauses the whole job (jobs.py) instead
+    # of burning the remaining segments' retries against a dead quota.
+    quota_hit = asyncio.Event()
+    quota_retry_after: list[float | None] = [None]
+    cancelled = _cancelled_projects()
+
+    # Batched checkpoint writes: successful segments accumulate here and are
+    # flushed to SQLite in one transaction per TTS_DB_BATCH_SIZE completions
+    # (and always at stage end / quota / cancel), instead of one synchronous
+    # write per segment on the event loop. Failures still write immediately
+    # via record_error so a flag is never lost behind a batch.
+    pending_writes: list[tuple[int, dict]] = []
+
+    async def _flush_writes() -> None:
+        async with lock:
+            if not pending_writes:
+                return
+            batch = pending_writes[:]
+            del pending_writes[:]
+        try:
+            await asyncio.to_thread(update_segments_batch, batch)
+        except Exception:
+            # Batching is an optimisation, not a correctness requirement.
+            # Fall back to per-segment writes so a checkpoint is never lost
+            # because the batch path failed.
+            LOGGER.warning(
+                "Batched segment write failed; falling back to per-segment writes",
+                exc_info=True,
+            )
+            for segment_id, fields in batch:
+                update_segment(segment_id, **fields)
+
+    async def _queue_write(segment_id: int, fields: dict) -> None:
+        async with lock:
+            pending_writes.append((segment_id, fields))
+            full = len(pending_writes) >= config.TTS_DB_BATCH_SIZE
+        if full:
+            await _flush_writes()
+
     for seg in segments:
+        if seg["id"] in unassigned_ids:
+            add_flag(
+                seg["id"],
+                pid,
+                "tts_failed",
+                "គ្មានតួអង្គត្រូវបានកំណត់សម្រាប់ប្រយោគនេះ។ សូមកំណត់តួអង្គ រួចបង្កើតសំឡេងឡើងវិញ។",
+            )
+            state["processed"] += 1
+            continue
         if _has_reusable_audio(project_root, seg):
             duration = seg.get("tts_duration")
             raw_path = Path(seg["tts_path"])
@@ -246,11 +433,13 @@ async def run(project: dict, report: Reporter) -> None:
                     measured = await asyncio.to_thread(media.clip_duration, wav)
                     normalized = rel_path(pid, wav)
                     if measured:
-                        update_segment(
+                        await _queue_write(
                             seg["id"],
-                            tts_path=normalized,
-                            tts_duration=measured,
-                            tts_status="ready",
+                            {
+                                "tts_path": normalized,
+                                "tts_duration": measured,
+                                "tts_status": "ready",
+                            },
                         )
                         seg["tts_path"] = normalized
                         seg["tts_duration"] = measured
@@ -263,7 +452,7 @@ async def run(project: dict, report: Reporter) -> None:
             if not duration:
                 duration = await asyncio.to_thread(media.clip_duration, clip)
                 if duration:
-                    update_segment(seg["id"], tts_duration=duration)
+                    await _queue_write(seg["id"], {"tts_duration": duration})
                     seg["tts_duration"] = duration
             if _fits_window(seg, duration, windows):
                 state["done"] += 1
@@ -272,66 +461,131 @@ async def run(project: dict, report: Reporter) -> None:
                 overlong.append(seg)
         else:
             pending.append(seg)
+    # Checkpoint any reusable-audio writes before synthesis starts.
+    await _flush_writes()
+
+    async def _report_progress() -> None:
+        await report(
+            5 + state["processed"] / total * 75,
+            items_done=state["processed"],
+            items_total=total,
+            substage="voice synthesis",
+        )
 
     async def record_error(seg: dict, error: str) -> None:
+        # Never discard audio that already exists on disk: keep the previous
+        # clip (and its duration) and only flag the failure for re-synthesis.
+        # tts_path is cleared only when there is no usable file to keep.
+        if _has_reusable_audio(project_root, seg):
+            # Restore the status the worker moved to "synthesizing" so the
+            # kept clip still counts as reusable on the next run.
+            update_segment(seg["id"], tts_status="ready")
+            add_flag(seg["id"], pid, "tts_failed", error)
+            async with lock:
+                errors.append((seg["idx"], error))
+                state["processed"] += 1
+            await _report_progress()
+            return
         update_segment(
             seg["id"], tts_path=None, tts_duration=None, tts_status="error"
         )
         seg["tts_path"] = None
         seg["tts_duration"] = None
         seg["tts_status"] = "error"
+        add_flag(seg["id"], pid, "tts_failed", error)
         async with lock:
             errors.append((seg["idx"], error))
             state["processed"] += 1
-            await report(5 + state["processed"] / total * 75)
+        await _report_progress()
 
     async def worker(seg: dict) -> None:
-        async with sem:
-            speaker = speakers.get(seg.get("speaker_id") or "", {})
-            voice = _voice_for_speaker(speaker, settings)
-            preset = speaker.get("preset") or "adult"
-            update_segment(
-                seg["id"],
-                tts_path=None,
-                tts_duration=None,
-                tts_status="synthesizing",
+        # Cancellation is checked before starting each worker, and quota
+        # exhaustion short-circuits the remaining segments. Edge concurrency
+        # is bounded inside synthesize_one (module-level semaphore held only
+        # around network calls, never through ffprobe / FFmpeg normalisation),
+        # so workers themselves run unbounded and a normalising segment never
+        # blocks the next segment's synthesis.
+        if pid in cancelled:
+            raise asyncio.CancelledError
+        if quota_hit.is_set():
+            await record_error(
+                seg, "Skipped: Edge TTS rate limit was already hit for this run."
             )
-            try:
-                path, duration = await synthesize_one(pid, seg, voice, preset, settings)
-            except Exception as exc:
-                await record_error(seg, str(exc))
-                return
-            if not path:
-                await record_error(seg, "No audio was generated.")
-                return
-            if not duration or duration <= 0:
-                await record_error(seg, "Generated audio has no measurable duration.")
-                return
-            update_segment(
-                seg["id"],
-                tts_path=path,
-                tts_duration=duration,
-                tts_status="ready",
+            return
+        speaker = speakers.get(seg.get("speaker_id") or "", {})
+        voice = _voice_for_speaker(speaker, settings)
+        preset = speaker.get("preset") or "adult"
+        # Only the status moves to "synthesizing": the previous tts_path
+        # stays in the DB (and on disk) until a new clip succeeds, so a
+        # failed attempt can never wipe a good clip.
+        update_segment(seg["id"], tts_status="synthesizing")
+        try:
+            path, duration = await asyncio.wait_for(
+                synthesize_one(pid, seg, voice, preset, settings),
+                timeout=TTS_SEGMENT_TIMEOUT,
             )
-            seg["tts_path"] = path
-            seg["tts_duration"] = duration
-            seg["tts_status"] = "ready"
-            if not _fits_window(seg, duration, windows):
-                overlong.append(seg)
-            else:
-                state["done"] += 1
-            async with lock:
-                state["processed"] += 1
-                await report(5 + state["processed"] / total * 75)
+        except TTSRateLimitError as exc:
+            quota_hit.set()
+            quota_retry_after[0] = exc.retry_after
+            await record_error(seg, str(exc))
+            return
+        except asyncio.TimeoutError:
+            await record_error(
+                seg,
+                f"Voice synthesis timed out after {TTS_SEGMENT_TIMEOUT:.0f}s.",
+            )
+            return
+        except Exception as exc:
+            await record_error(seg, str(exc))
+            return
+        if not path:
+            await record_error(seg, "No audio was generated.")
+            return
+        if not duration or duration <= 0:
+            await record_error(seg, "Generated audio has no measurable duration.")
+            return
+        # Success checkpoint goes through the write batch (flushed every
+        # TTS_DB_BATCH_SIZE completions and at stage end).
+        await _queue_write(
+            seg["id"],
+            {"tts_path": path, "tts_duration": duration, "tts_status": "ready"},
+        )
+        seg["tts_path"] = path
+        seg["tts_duration"] = duration
+        seg["tts_status"] = "ready"
+        if not _fits_window(seg, duration, windows):
+            overlong.append(seg)
+        else:
+            state["done"] += 1
+        async with lock:
+            state["processed"] += 1
+        await _report_progress()
 
     if state["processed"]:
-        await report(5 + state["processed"] / total * 75)
+        await _report_progress()
     await asyncio.gather(*(worker(seg) for seg in pending))
+    # Flush any batched checkpoints before the quota/cancel checks below,
+    # so a pause or cancel never loses completed segments.
+    await _flush_writes()
+    if pid in cancelled:
+        raise asyncio.CancelledError
+    if quota_hit.is_set():
+        # Rate limiting pauses the job (jobs.py catches TTSRateLimitError and
+        # stores TTS_QUOTA + retry_after) instead of failing the stage.
+        raise TTSRateLimitError(
+            "Edge TTS rate limit exceeded during voice synthesis",
+            retry_after=quota_retry_after[0],
+        )
     if errors:
-        first_idx, first_error = errors[0]
-        raise RuntimeError(
-            f"Voice synthesis failed for {len(errors)}/{total} segments. "
-            f"First error at segment {first_idx + 1}: {first_error}"
+        # Skip-and-flag: failed segments keep a "tts_failed" flag (and any
+        # previous audio) and the stage still completes so later stages run.
+        # The export gate reports the missing audio instead of this stage
+        # failing the whole job.
+        LOGGER.warning(
+            "Voice synthesis failed for %d/%d segment(s); flagged as tts_failed: %s",
+            len(errors),
+            total,
+            "; ".join(f"segment {idx + 1}: {error}" for idx, error in errors[:5]),
         )
 
     for segment in {item["id"]: item for item in overlong}.values():

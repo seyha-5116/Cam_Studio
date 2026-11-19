@@ -4,23 +4,28 @@ import { ImagePlus, Type } from "lucide-react";
 import type { ChangeEvent } from "react";
 import type { EditorDesign } from "@/lib/editorDesign";
 import { CreditOverlayStudio } from "@/components/editor/CreditOverlayStudio";
+import { useToast } from "@/components/ToastProvider";
+import { KHMER_FONTS } from "./khmerFonts";
 import { cn } from "@/lib/utils";
 
-const KHMER_FONTS = ["Noto Sans Khmer", "Battambang", "Kantumruy Pro", "Hanuman"];
 const MAX_LOGO_BYTES = 1024 * 1024;
 
 export function CaptionBranding({
   projectId,
   design,
   onChange,
+  onPreviewEffect,
 }: {
   projectId: string;
   design: EditorDesign;
   onChange: (patch: Partial<EditorDesign>) => void;
+  /** Forwarded to CreditOverlayStudio: seeks the stage video to preview the credit effect. */
+  onPreviewEffect?: (startSeconds: number) => void;
 }) {
+  const { toast } = useToast();
   const processLogo = async (file: File) => {
     if (file.size > MAX_LOGO_BYTES) {
-      window.alert("រូប Logo ធំពេក។ សូមជ្រើសរូបដែលមានទំហំតិចជាង 1 MB។");
+      toast("error", "រូប Logo ធំពេក។ សូមជ្រើសរូបដែលមានទំហំតិចជាង 1 MB។");
       return;
     }
     const useLogo = (logoData: string) => onChange({
@@ -53,16 +58,16 @@ export function CaptionBranding({
           canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
           URL.revokeObjectURL(objectUrl);
           const pngData = canvas.toDataURL("image/png");
-          if (pngData.length > MAX_LOGO_BYTES * 1.4) { window.alert("Logo ក្រោយបម្លែងមានទំហំធំពេក។ សូមប្រើរូប SVG សាមញ្ញជាងនេះ។"); return; }
+          if (pngData.length > MAX_LOGO_BYTES * 1.4) { toast("error", "Logo ក្រោយបម្លែងមានទំហំធំពេក។ សូមប្រើរូប SVG សាមញ្ញជាងនេះ។"); return; }
           useLogo(pngData);
         };
-        image.onerror = () => { URL.revokeObjectURL(objectUrl); window.alert("មិនអាចអាន SVG Logo នេះបានទេ។"); };
+        image.onerror = () => { URL.revokeObjectURL(objectUrl); toast("error", "មិនអាចអាន SVG Logo នេះបានទេ។"); };
         image.src = objectUrl;
         return;
-      } catch { window.alert("SVG មិនត្រឹមត្រូវ ឬមិនអាចបម្លែងបានទេ។"); return; }
+      } catch { toast("error", "SVG មិនត្រឹមត្រូវ ឬមិនអាចបម្លែងបានទេ។"); return; }
     }
     if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
-      window.alert("សូមជ្រើស PNG, JPG, WebP ឬ SVG សម្រាប់ Logo។");
+      toast("error", "សូមជ្រើស PNG, JPG, WebP ឬ SVG សម្រាប់ Logo។");
       return;
     }
     const reader = new FileReader();
@@ -112,53 +117,53 @@ export function CaptionBranding({
       <div className="flex flex-wrap items-center gap-2">
         <div className="grid h-9 w-9 place-items-center rounded-xl border border-cyan-300/20 bg-cyan-300/[0.07] text-cyan-200"><Type size={16} /></div>
         <div className="min-w-0 flex-1">
-          <h2 className="font-khmer text-[13px] font-medium text-white/85">រចនាអក្សររត់ និងស្លាកអ្នកបង្កើត</h2>
-          <p className="mt-0.5 text-[11px] text-white/35">កែអត្ថបទខ្មែរតាមសំឡេងនិយាយ ហើយមើលលទ្ធផលផ្ទាល់ក្នុងវីដេអូ។</p>
+          <h2 className="font-khmer text-sm font-semibold text-white/85">រចនាអក្សររត់ និងស្លាកអ្នកបង្កើត</h2>
+          <p className="mt-0.5 text-xs text-white/60">កែអត្ថបទខ្មែរតាមសំឡេងនិយាយ ហើយមើលលទ្ធផលផ្ទាល់ក្នុងវីដេអូ។</p>
         </div>
-        <span className="chip chip-jade text-[10px]">រក្សាទុកស្វ័យប្រវត្តិ</span>
+        <span className="chip chip-jade text-xs">រក្សាទុកស្វ័យប្រវត្តិ</span>
       </div>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <label className="space-y-1.5">
-          <span className="text-[10px] text-white/45">ពុម្ពអក្សរខ្មែរ</span>
-          <select className="select text-[12px]" value={design.captionFont} onChange={(e) => onChange({ captionFont: e.target.value })}>
+          <span className="text-xs text-white/60">ពុម្ពអក្សរខ្មែរ</span>
+          <select className="select text-sm" value={design.captionFont} onChange={(e) => onChange({ captionFont: e.target.value })}>
             {KHMER_FONTS.map((font) => <option key={font}>{font}</option>)}
           </select>
         </label>
         <label className="space-y-1.5">
-          <span className="flex justify-between text-[10px] text-white/45"><span>ទំហំអក្សរ</span><span>{design.captionSize}px</span></span>
+          <span className="flex justify-between text-xs text-white/60"><span>ទំហំអក្សរ</span><span>{design.captionSize}px</span></span>
           <input aria-label="Caption font size" className="mt-2 w-full accent-emerald-400" type="range" min="16" max="40" step="1" value={design.captionSize} onChange={(e) => onChange({ captionSize: Number(e.target.value) })} />
         </label>
         <label className="space-y-1.5">
-          <span className="text-[10px] text-white/45">ពណ៌អក្សរ</span>
+          <span className="text-xs text-white/60">ពណ៌អក្សរ</span>
           <span className="flex h-10 items-center gap-2 rounded-xl border border-white/[0.08] bg-black/20 px-2.5">
             <input aria-label="Caption font color" type="color" value={design.captionColor} onChange={(e) => onChange({ captionColor: e.target.value })} className="h-6 w-8 cursor-pointer border-0 bg-transparent p-0" />
-            <span className="font-mono text-[11px] text-white/55">{design.captionColor.toUpperCase()}</span>
+            <span className="font-mono text-xs text-white/60">{design.captionColor.toUpperCase()}</span>
           </span>
         </label>
         <label className="space-y-1.5">
-          <span className="text-[10px] text-white/45">ទីតាំងអក្សររត់</span>
-          <select className="select text-[12px]" value={design.captionPosition} onChange={(e) => onChange({ captionPosition: e.target.value as EditorDesign["captionPosition"] })}>
+          <span className="text-xs text-white/60">ទីតាំងអក្សររត់</span>
+          <select className="select text-sm" value={design.captionPosition} onChange={(e) => onChange({ captionPosition: e.target.value as EditorDesign["captionPosition"] })}>
             <option value="bottom">ខាងក្រោម</option><option value="top">ខាងលើ</option>
           </select>
         </label>
       </div>
 
       <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-white/[0.06] pt-4">
-        <label onDragOver={(event) => { event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const file = event.dataTransfer.files[0]; if (file) void processLogo(file); }} className="flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-[11px] text-white/65 transition hover:border-white/20">
+        <label onDragOver={(event) => { event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const file = event.dataTransfer.files[0]; if (file) void processLogo(file); }} className="flex min-h-9 cursor-pointer items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-xs text-white/70 transition hover:border-white/20">
           <ImagePlus size={14} className="text-emerald-300" />
           {design.logoData ? "ប្តូររូប Logo" : "បន្ថែមរូប Logo"}
           <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className="sr-only" onChange={chooseLogo} />
         </label>
         {design.logoData ? <img src={design.logoData} alt="Logo preview" className="h-8 w-8 rounded-full border border-white/15 object-cover" /> : null}
-        <textarea rows={2} className="input min-h-[42px] min-w-[180px] flex-1 resize-y py-2 text-[12px]" value={design.credit} onChange={(e) => updateCredit(e.target.value)} placeholder="ឈ្មោះអ្នកបង្កើត / Creator credit" maxLength={120} />
-        <button type="button" onClick={showCreditOverlay} aria-pressed={design.showLogo} className={cn("rounded-xl border px-3 py-2 text-[11px] transition", design.showLogo ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-200" : "border-white/10 text-white/45 hover:text-white/70")}>Credit/Logo បង្ហាញ</button>
-        <button type="button" onClick={hideCreditOverlay} aria-pressed={!design.showLogo} className={cn("rounded-xl border px-3 py-2 text-[11px] transition", !design.showLogo ? "border-rose-300/25 bg-rose-300/[0.06] text-rose-200/70" : "border-white/10 text-white/40 hover:text-white/70")}>Credit/Logo លាក់</button>
-        {(design.logoData || design.credit) ? <button type="button" onClick={() => onChange({ logoData: "", credit: "", showLogo: false })} className="text-[10px] text-white/35 hover:text-rose-300">លុប Credit / Logo</button> : null}
-        <span className="w-full text-[10px] text-white/25">រូបភាព PNG, JPG ឬ WebP · ទំហំអតិបរមា 1 MB</span>
+        <textarea rows={2} className="input min-h-[42px] min-w-[180px] flex-1 resize-y py-2 text-sm" value={design.credit} onChange={(e) => updateCredit(e.target.value)} placeholder="ឈ្មោះអ្នកបង្កើត / Creator credit" maxLength={120} />
+        <button type="button" onClick={showCreditOverlay} aria-pressed={design.showLogo} className={cn("min-h-9 rounded-xl border px-3 py-2 text-xs transition", design.showLogo ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-200" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo បង្ហាញ</button>
+        <button type="button" onClick={hideCreditOverlay} aria-pressed={!design.showLogo} className={cn("min-h-9 rounded-xl border px-3 py-2 text-xs transition", !design.showLogo ? "border-rose-300/25 bg-rose-300/[0.06] text-rose-200/70" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo លាក់</button>
+        {(design.logoData || design.credit) ? <button type="button" onClick={() => onChange({ logoData: "", credit: "", showLogo: false })} className="min-h-9 text-xs text-white/60 hover:text-rose-300">លុប Credit / Logo</button> : null}
+        <span className="w-full text-xs text-white/60">រូបភាព PNG, JPG ឬ WebP · ទំហំអតិបរមា 1 MB</span>
       </div>
 
-      <CreditOverlayStudio projectId={projectId} design={design} onChange={onChange} />
+      <CreditOverlayStudio projectId={projectId} design={design} onChange={onChange} onPreviewEffect={onPreviewEffect} />
 
     </section>
   );

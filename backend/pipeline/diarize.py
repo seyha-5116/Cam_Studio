@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
 import tempfile
 import wave
 from pathlib import Path
@@ -143,6 +145,77 @@ def _encode_with_fallback(
         return _encode_windows(cpu_encoder, windows)
 
 
+def _is_valid_mono16k(path: Path) -> bool:
+    """True when path is a mono 16 kHz PCM16 WAV (ingest's full.wav)."""
+    try:
+        with wave.open(str(path), "rb") as audio_file:
+            return (
+                audio_file.getnchannels() == 1
+                and audio_file.getsampwidth() == 2
+                and audio_file.getframerate() == SAMPLE_RATE
+                and audio_file.getnframes() > 0
+            )
+    except Exception:
+        return False
+
+
+def _window_key(segment: dict, audio: np.ndarray) -> str:
+    """Cache key: segment time + hash of the exact window samples."""
+    digest = hashlib.sha1(np.ascontiguousarray(audio).tobytes()).hexdigest()[:16]
+    return f"{float(segment['start']):.3f}-{float(segment['end']):.3f}-{digest}"
+
+
+def _encode_windows_cached(
+    encoder, windows, cache_path: Path, cache_dir: Path, device: str
+) -> np.ndarray:
+    """Encode speech windows, reusing embeddings cached from a prior run.
+
+    The cache lives in the project's audio folder (not the temp work dir)
+    and is keyed by segment time + audio hash, so a re-run only embeds
+    windows that actually changed. Set DIARIZE_EMBEDDING_CACHE=0 to
+    disable it. Speaker assignment / clustering logic is untouched.
+    """
+    cached: dict[str, np.ndarray] = {}
+    if os.getenv("DIARIZE_EMBEDDING_CACHE", "1") not in {"0", "false", "no"}:
+        try:
+            if cache_path.is_file():
+                data = np.load(cache_path, allow_pickle=False)
+                keys = [str(key) for key in data["keys"]]
+                embeddings = data["embeddings"]
+                cached = {
+                    key: np.asarray(emb, dtype=np.float32)
+                    for key, emb in zip(keys, embeddings)
+                }
+        except Exception:
+            LOGGER.debug(
+                "Ignoring unreadable diarization embedding cache", exc_info=True
+            )
+            cached = {}
+    keys = [_window_key(segment, audio) for segment, audio in windows]
+    missing = [i for i, key in enumerate(keys) if key not in cached]
+    if missing:
+        LOGGER.info(
+            "Encoding %d of %d speaker windows (%d cached)",
+            len(missing),
+            len(windows),
+            len(windows) - len(missing),
+        )
+        fresh = _encode_with_fallback(
+            encoder, [windows[i] for i in missing], cache_dir, device
+        )
+        for index, embedding in zip(missing, fresh):
+            cached[keys[index]] = np.asarray(embedding, dtype=np.float32)
+    embeddings = np.asarray([cached[key] for key in keys], dtype=np.float32)
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            cache_path, keys=np.asarray(keys), embeddings=embeddings
+        )
+    except Exception:
+        LOGGER.debug("Could not save diarization embedding cache", exc_info=True)
+    return embeddings
+
+
 def _embedding_tracks(
     windows: list[tuple[dict, np.ndarray]],
     embeddings: np.ndarray,
@@ -261,9 +334,18 @@ def _diarize_source(
     cache_dir: Path,
     segments: list[dict],
 ) -> tuple[dict[str, list[tuple[float, float]]], np.ndarray, int]:
-    audio_path = work_dir / "diarization.wav"
-    if not media.extract_audio(source, audio_path, sample_rate=SAMPLE_RATE):
-        raise RuntimeError("Could not extract audio for speaker diarization.")
+    # Ingest already extracted this exact audio as audio/full.wav (mono
+    # 16 kHz PCM16). Reuse it instead of decoding the whole video again;
+    # only fall back to a fresh extraction when it is missing or invalid.
+    # work_dir is a temp dir inside the project folder, so its parent is
+    # the project folder.
+    ingest_wav = work_dir.parent / "audio" / "full.wav"
+    if _is_valid_mono16k(ingest_wav):
+        audio_path = ingest_wav
+    else:
+        audio_path = work_dir / "diarization.wav"
+        if not media.extract_audio(source, audio_path, sample_rate=SAMPLE_RATE):
+            raise RuntimeError("Could not extract audio for speaker diarization.")
     samples, sample_rate = _read_mono_audio(audio_path)
     try:
         windows = _speech_windows(segments, samples, sample_rate)
@@ -273,7 +355,10 @@ def _diarize_source(
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         encoder = _load_encoder(cache_dir, device)
-        embeddings = _encode_with_fallback(encoder, windows, cache_dir, device)
+        cache_path = work_dir.parent / "audio" / "diarize_embeddings.npz"
+        embeddings = _encode_windows_cached(
+            encoder, windows, cache_path, cache_dir, device
+        )
         tracks = _embedding_tracks(windows, embeddings, sample_rate)
     except Exception as exc:
         LOGGER.exception("Local speaker matching failed")
@@ -548,7 +633,7 @@ async def run(project: dict, report: Reporter) -> None:
     if not source or not source.is_file():
         raise RuntimeError("The source video is missing; cannot identify its speakers.")
 
-    await report(1)
+    await report(5, substage="embed")
     with tempfile.TemporaryDirectory(
         prefix="diarize-", dir=str(project_dir(pid))
     ) as temporary:
@@ -559,7 +644,9 @@ async def run(project: dict, report: Reporter) -> None:
             project_dir(pid).parents[1] / "models" / "torch" / "speechbrain",
             segments,
         )
+        await report(60, substage="cluster")
         await asyncio.to_thread(
             _persist_assignments, pid, segments, tracks, samples, sample_rate
         )
+        await report(85, substage="assign")
     await report(100)

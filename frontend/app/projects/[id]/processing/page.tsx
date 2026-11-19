@@ -392,6 +392,15 @@ export default function ProcessingPage() {
     : 0;
 
   const completed = displayStages.filter((stage) => stage.status === "done").length;
+  // Real sentence count: prefer a segments array on the project payload,
+  // else the item total of the transcription/segmentation stage, else "—".
+  const segmentCount = useMemo(() => {
+    const fromProject = (project as unknown as { segments?: unknown[] } | null)?.segments;
+    if (Array.isArray(fromProject)) return fromProject.length;
+    const counted = displayStages.find((stage) => /transcri|segment|translate/i.test(stage.key));
+    if (counted?.items_total != null) return counted.items_total;
+    return null;
+  }, [project, displayStages]);
   const duration = project?.duration || 0;
   const isFailed = status === "failed";
   const isCancelled = status === "cancelled";
@@ -728,7 +737,7 @@ export default function ProcessingPage() {
 
             <div className="mt-4 grid grid-cols-3 gap-2">
               {[
-                { label: "ប្រយោគ", value: isDone ? "14" : "—" },
+                { label: "ប្រយោគ", value: isDone ? (segmentCount != null ? String(segmentCount) : "—") : "—" },
                 { label: "រយៈពេល", value: duration ? formatTime(duration) : "—" },
                 { label: "ដំណាក់កាល", value: `${completed}/${displayStages.length}` },
               ].map((item) => (

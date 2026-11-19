@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Loader2, RefreshCw, Sparkles } from "lucide-react";
 import { api } from "@/lib/api";
@@ -9,11 +9,17 @@ import { useToast } from "@/components/ToastProvider";
 
 type Props = Pick<Project, "id" | "title" | "story_title" | "story_title_status" | "story_title_error" | "status">;
 
+const POLL_INTERVAL_MS = 2500;
+const MAX_POLL_ATTEMPTS = 30; // ~75s, then stop polling and offer a retry.
+
 export function StoryTitleCard({ project }: { project: Props }) {
   const { toast } = useToast();
   const [title, setTitle] = useState(project.story_title || "");
   const [status, setStatus] = useState<Project["story_title_status"]>(project.story_title_status || "pending");
   const [error, setError] = useState(project.story_title_error || "");
+  const [pollExpired, setPollExpired] = useState(false);
+  const [pollCycle, setPollCycle] = useState(0);
+  const pollAttempts = useRef(0);
 
   useEffect(() => {
     setTitle(project.story_title || "");
@@ -35,14 +41,33 @@ export function StoryTitleCard({ project }: { project: Props }) {
   useEffect(() => {
     if (project.status !== "ready" && project.status !== "exported") return;
     if (status !== "generating") return;
+    setPollExpired(false);
+    pollAttempts.current = 0;
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 2500);
+    const timer = window.setInterval(() => {
+      pollAttempts.current += 1;
+      if (pollAttempts.current >= MAX_POLL_ATTEMPTS) {
+        window.clearInterval(timer);
+        setPollExpired(true);
+        return;
+      }
+      void refresh();
+    }, POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [project.status, refresh, status]);
+  }, [project.status, refresh, status, pollCycle]);
+
+  const retryPoll = () => {
+    setPollExpired(false);
+    pollAttempts.current = 0;
+    setPollCycle((value) => value + 1);
+    void refresh();
+  };
 
   const generate = async () => {
     setStatus("generating");
     setError("");
+    setPollExpired(false);
+    pollAttempts.current = 0;
     try {
       const result = await api.generateStoryTitle(project.id);
       setTitle(result.story_title || "");
@@ -77,6 +102,17 @@ export function StoryTitleCard({ project }: { project: Props }) {
             )}
             {error && status !== "generating" && (
               <p className="mt-1 font-khmer text-xs leading-relaxed text-amber-200/75">{error}</p>
+            )}
+            {pollExpired && status === "generating" && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <p className="font-khmer text-xs leading-relaxed text-amber-200/75">
+                  ចំណងជើងនៅមិនទាន់រួចរាល់ក្រោយរង់ចាំមួយរយៈ។ សូមសាកពិនិត្យម្ដងទៀត។
+                </p>
+                <button onClick={retryPoll} className="btn btn-ghost btn-sm font-khmer">
+                  <RefreshCw size={13} />
+                  ពិនិត្យម្ដងទៀត
+                </button>
+              </div>
             )}
             {title && <p className="mt-1 font-khmer text-[11px] text-white/35">ចំណងជើងដើម៖ {project.title}</p>}
           </div>

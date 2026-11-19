@@ -78,9 +78,13 @@ def merge_chunk_segments(
             duplicate = False
             for existing in reversed(merged[-40:]):
                 time_overlap = min(gend, existing["end"]) - max(gstart, existing["start"])
-                same_text = _similar(text, existing["text"]) >= similarity
                 near = abs(gstart - existing["start"]) <= overlap + 0.5
-                if same_text and (time_overlap > 0 or near):
+                # Cheap time test first: difflib similarity is the expensive
+                # part and can only matter when the two lines can overlap.
+                if time_overlap <= 0 and not near:
+                    continue
+                same_text = _similar(text, existing["text"]) >= similarity
+                if same_text:
                     duplicate = True
                     # Keep the earliest start / latest end for the same line.
                     existing["start"] = min(existing["start"], gstart)

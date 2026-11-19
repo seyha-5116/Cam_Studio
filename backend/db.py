@@ -447,6 +447,31 @@ def update_segment(segment_id: int, **fields: Any) -> None:
         conn.execute(f"UPDATE segments SET {keys} WHERE id = ?", values)
 
 
+def update_segments_batch(updates):
+    """Apply many segment updates in one connection/transaction.
+
+    One SQLite commit for the whole batch instead of one open/commit per
+    segment - used by the TTS/timing hot loops. Returns rows updated.
+    Callers must still flush promptly (small batch size / stage end) so a
+    crash does not lose more than a batch of checkpoints.
+    """
+    items = [(sid, dict(fields)) for sid, fields in updates if fields]
+    if not items:
+        return 0
+    count = 0
+    with connect() as conn:
+        for segment_id, fields in items:
+            if "locked" in fields:
+                fields["locked"] = int(bool(fields["locked"]))
+            keys = ", ".join(f"{k} = ?" for k in fields)
+            values = list(fields.values()) + [segment_id]
+            cursor = conn.execute(
+                f"UPDATE segments SET {keys} WHERE id = ?", values
+            )
+            count += cursor.rowcount
+    return count
+
+
 # --------------------------------------------------------------------------- #
 # Speakers
 # --------------------------------------------------------------------------- #
@@ -534,7 +559,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tts_voice_male": "km-KH-PisethNeural",
     "tts_voice_female": "km-KH-SreymomNeural",
     "auto_refine": True,
-    "stt_model": "small",
+    # None lets the hardware-aware default in config.WHISPER_MODEL apply
+    # ("small" on CPU, "large-v3-turbo" on a GPU with enough VRAM). An explicit
+    # user choice stored here still wins.
+    "stt_model": None,
     "stt_device": "auto",
     "stt_compute": "auto",
     "require_coverage": True,
@@ -664,6 +692,20 @@ def add_flag(segment_id: int, project_id: str, kind: str, reason: str) -> None:
             "INSERT INTO segment_flags (segment_id, project_id, kind, reason, created_at) VALUES (?, ?, ?, ?, ?)",
             (segment_id, project_id, kind, reason, now()),
         )
+
+
+def add_flags_batch(project_id, flags):
+    """Insert many (segment_id, kind, reason) flags in one transaction."""
+    items = list(flags)
+    if not items:
+        return 0
+    ts = now()
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO segment_flags (segment_id, project_id, kind, reason, created_at) VALUES (?, ?, ?, ?, ?)",
+            [(sid, project_id, kind, reason, ts) for sid, kind, reason in items],
+        )
+    return len(items)
 
 
 def get_flags(project_id: str) -> list[dict[str, Any]]:

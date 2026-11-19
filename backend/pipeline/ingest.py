@@ -119,14 +119,30 @@ async def run(project: dict, report: Reporter) -> None:
 
     source = await _download(project, report)
     duration = None
+    # INGEST_FAST_PATH (config.py, Worker B): when a trusted duration is
+    # already known (URL preview metadata or a previous probe stored on the
+    # project) and the source is already local, skip ffprobe entirely.
+    # Otherwise probe once; media.probe() caches the result for the rest of
+    # this process. A local file is never re-encoded here: it is probed at
+    # most once and its audio extracted once.
+    fast_path = bool(getattr(config, "INGEST_FAST_PATH", False)) and known_duration > 0
     if source and source.exists():
-        duration = await asyncio.to_thread(media.probe_duration, source)
         db.update_project(pid, source_path=source.name)
+        if fast_path:
+            duration = known_duration
+        else:
+            info = await asyncio.to_thread(media.probe, source)
+            duration = info.get("duration") if info else None
     elif project.get("source_path"):
         candidate = folder / project["source_path"]
         if candidate.exists():
             source = candidate
-            duration = await asyncio.to_thread(media.probe_duration, source)
+            if fast_path:
+                duration = known_duration
+            else:
+                info = await asyncio.to_thread(media.probe, source)
+                duration = info.get("duration") if info else None
+    await report(10, substage="probe")
 
     # URL preview already provides a trusted duration. Use it if a local probe
     # cannot read the container header, rather than failing a valid download.
@@ -139,24 +155,54 @@ async def run(project: dict, report: Reporter) -> None:
             "មិនអាចកំណត់រយៈពេលវីដេអូបានទេ។ សូមពិនិត្យថា FFmpeg/FFprobe ដំឡើងរួច ហើយឯកសារមានសុពលភាព។"
         )
 
-    await report(30)
+    await report(15, substage="probe")
     db.update_project(pid, duration=round(float(duration), 3))
     project["duration"] = duration
 
     if source and source.exists():
+        # Thumbnail is a single fast frame grab (-ss before -i, one frame);
+        # it stays on the hot path but costs ~a second, not a transcode.
+        await report(20, substage="thumbnail")
         thumb = folder / THUMB_NAME
         if not thumb.exists() and await asyncio.to_thread(media.make_thumbnail, source, thumb, 1.0):
             db.update_project(pid, thumbnail=f"projects/{pid}/{THUMB_NAME}")
-        await report(55)
+        await report(30, substage="audio")
 
         # A full-length H.264 proxy can take longer than extracting audio and
         # is only needed for the editor preview. Do not block every processing
         # stage on this optional transcode. The project API falls back to the
         # original source until a proxy exists.
         wav = folder / "audio" / "full.wav"
-        if not wav.exists():
-            await asyncio.to_thread(media.extract_audio, source, wav, 16000)
-        await report(75)
+        loop = asyncio.get_running_loop()
+
+        def audio_progress(pct: float) -> None:
+            # FFmpeg progress runs in a worker thread; schedule the async
+            # report on the event loop (jobs.py throttles DB writes to 2 Hz,
+            # so frequent callbacks here are safe).
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(
+                    report(
+                        35 + pct * 0.35,
+                        substage="audio",
+                        items_done=int(pct),
+                        items_total=100,
+                    )
+                )
+            )
+
+        # One 16 kHz mono extraction, cached by source size/mtime: a re-run
+        # reuses full.wav instead of decoding the whole video again.
+        ok, _reused = await asyncio.to_thread(
+            media.extract_audio_cached,
+            source,
+            wav,
+            16000,
+            progress=audio_progress,
+            total_duration=float(duration),
+        )
+        if not ok:
+            raise RuntimeError("មិនអាចទាញសំឡេងចេញពីវីដេអូបានទេ។")
+        await report(72, substage="waveform")
         if wav.exists():
             peaks = await asyncio.to_thread(media.waveform_peaks, wav, 600)
             if peaks:
@@ -164,10 +210,12 @@ async def run(project: dict, report: Reporter) -> None:
             if (project.get("language") or "zh") == "auto" and not project.get(
                 "detected_language"
             ):
+                await report(82, substage="language")
                 await _detect_language(project, wav, float(duration))
-        await report(90)
+        await report(90, substage="chunks")
 
     chunks = db_module_plan(duration)
+    await report(95, substage="chunks", items_done=len(chunks), items_total=len(chunks))
     db.set_chunks(pid, chunks)
     db.update_project(pid, duration=round(float(duration), 3))
     await report(100)

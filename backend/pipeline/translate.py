@@ -395,8 +395,8 @@ async def run(project: dict, report: Reporter) -> None:
     LOGGER.info("Translation started for project %s: %d dialogue lines", pid, total)
     done = 0
     concurrency = min(
-        config.LLM_BATCH_CONCURRENCY,
-        2 if (settings.get("llm_provider") or "").lower() == "ollama" else config.LLM_BATCH_CONCURRENCY,
+        config.LLM_CONCURRENCY,
+        2 if (settings.get("llm_provider") or "").lower() == "ollama" else config.LLM_CONCURRENCY,
     )
     semaphore = asyncio.Semaphore(concurrency)
     positions = {seg["idx"]: pos for pos, seg in enumerate(segments)}
@@ -427,6 +427,38 @@ async def run(project: dict, report: Reporter) -> None:
             update_segment(seg["id"], text_km_draft=text)
             seg["text_km_draft"] = text
 
+    # Identical source lines repeat constantly in movies ("是的", "什么?", ...).
+    # Translate each distinct Chinese sentence once: reuse the validated
+    # translation of an already-cached line, and translate only one
+    # representative per distinct text among the lines still needing AI.
+    known_text: dict[str, str] = {}
+    for seg in segments:
+        if seg not in invalid:
+            text = (seg.get("text_zh") or "").strip()
+            if text:
+                known_text.setdefault(text, seg.get("text_km_draft") or "")
+    still_invalid: list[dict] = []
+    for seg in invalid:
+        cached_text = known_text.get((seg.get("text_zh") or "").strip())
+        if cached_text:
+            if cached_text != (seg.get("text_km_draft") or ""):
+                update_segment(seg["id"], text_km_draft=cached_text)
+                seg["text_km_draft"] = cached_text
+        else:
+            still_invalid.append(seg)
+    invalid = still_invalid
+    representatives: list[dict] = []
+    dup_map: dict[int, list[dict]] = {}
+    seen_text: dict[str, dict] = {}
+    for seg in invalid:
+        text = (seg.get("text_zh") or "").strip()
+        rep = seen_text.get(text)
+        if rep is None:
+            seen_text[text] = seg
+            representatives.append(seg)
+        else:
+            dup_map.setdefault(rep["idx"], []).append(seg)
+
     done = total - len(invalid)
     await report(
         8 + done / total * 92,
@@ -438,9 +470,11 @@ async def run(project: dict, report: Reporter) -> None:
 
     # Group bad lines by nearby transcript windows. This preserves context but
     # avoids asking Gemini to regenerate good lines in every affected batch.
+    # Only representatives are sent; duplicates copy the representative's
+    # translation when its batch completes (see the as_completed loop).
     window_size = BATCH * 8
     grouped: dict[int, list[dict]] = {}
-    for seg in invalid:
+    for seg in representatives:
         group = positions[seg["idx"]] // window_size
         grouped.setdefault(group, []).append(seg)
     pending = [
@@ -451,11 +485,13 @@ async def run(project: dict, report: Reporter) -> None:
     ]
 
     LOGGER.warning(
-        "Translation project %s: %d/%d lines cached; %d targeted AI batches remain",
+        "Translation project %s: %d/%d lines cached; %d targeted AI batches remain "
+        "(%d duplicate lines reuse a representative translation)",
         pid,
         done,
         total,
         len(pending),
+        sum(len(dups) for dups in dup_map.values()),
     )
 
     async def translate_targets(targets: list[dict]):
@@ -495,7 +531,14 @@ async def run(project: dict, report: Reporter) -> None:
                 if text != (seg.get("text_km_draft") or ""):
                     update_segment(seg["id"], text_km_draft=text)
                     seg["text_km_draft"] = text
-            done += len(batch)
+                # Identical source lines share the representative's result.
+                for dup in dup_map.get(seg["idx"], []):
+                    if text != (dup.get("text_km_draft") or ""):
+                        update_segment(dup["id"], text_km_draft=text)
+                        dup["text_km_draft"] = text
+            done += len(batch) + sum(
+                len(dup_map.get(seg["idx"], [])) for seg in batch
+            )
             await report(
                 8 + done / total * 92,
                 items_done=done,

@@ -126,6 +126,20 @@ def _cpu_model(size: str, *, local_files_only: bool = False) -> tuple[Any, str]:
     raise last_error
 
 
+def _resolve_compute(device: str, compute: str | None) -> str:
+    """Resolve "auto" compute the same way everywhere: float16 on CUDA, int8 on CPU."""
+    compute = compute or config.WHISPER_COMPUTE
+    if compute == "auto":
+        cuda_available = device != "cpu" and cuda_runtime_status()["available"]
+        return "float16" if cuda_available else "int8"
+    return compute
+
+
+def _cache_key(size: str, device: str, compute: str | None) -> str:
+    """The exact key get_model() uses, so CPU fallbacks are found again."""
+    return f"{size}:{device}:{_resolve_compute(device, compute)}"
+
+
 def import_status() -> dict[str, Any]:
     try:
         import faster_whisper  # type: ignore  # noqa: F401
@@ -145,11 +159,8 @@ def get_model(size: str | None = None, device: str | None = None, compute: str |
 
     size = size or config.WHISPER_MODEL
     device = device or config.WHISPER_DEVICE
-    compute = compute or config.WHISPER_COMPUTE
-    if compute == "auto":
-        cuda_available = device != "cpu" and cuda_runtime_status()["available"]
-        compute = "int8_float16" if cuda_available else "int8"
-    key = f"{size}:{device}:{compute}"
+    compute = _resolve_compute(device, compute)
+    key = _cache_key(size, device, compute)
     with _MODEL_LOCK:
         if key not in _MODELS:
             if device == "auto":
@@ -210,6 +221,11 @@ def _transcribe(
             exc,
         )
         cpu_model, actual_size = _cpu_model(size)
+        with _MODEL_LOCK:
+            # Same cache-key fix as the tiny fallback below: remember the CPU
+            # model under the requested key so the next chunk does not retry
+            # the failed CUDA load.
+            _MODELS[_cache_key(size, effective_device, compute)] = cpu_model
         try:
             segments, info = cpu_model.transcribe(audio, **options)
             return collect(segments), info
@@ -219,7 +235,11 @@ def _transcribe(
             _LOG.warning("CPU memory is tight; retrying with the tiny Whisper model")
         cpu_model, actual_size = _cpu_model("tiny", local_files_only=True)
         with _MODEL_LOCK:
-            _MODELS[f"{size}:auto:{compute or config.WHISPER_COMPUTE}"] = cpu_model
+            # Cache the tiny CPU fallback under the exact key get_model()
+            # resolves for this request. The old code stored it under the
+            # unresolved "auto" compute value, so the next call never hit
+            # this entry and reloaded (and re-failed) the CUDA model.
+            _MODELS[_cache_key(size, effective_device, compute)] = cpu_model
         segments, info = cpu_model.transcribe(audio, **options)
         return collect(segments), info
 
@@ -293,8 +313,8 @@ def detect_language(
     return {"lang": lang, "confidence": prob, "seconds": window}
 
 
-def transcribe(
-    audio_path: Path,
+def _transcribe_samples(
+    audio: Any,
     *,
     language: str = "zh",
     size: str | None = None,
@@ -302,8 +322,7 @@ def transcribe(
     compute: str | None = None,
     progress: Callable[[float], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Transcribe one chunk. Timestamps are relative to the chunk start."""
-    audio = _decode_audio(audio_path)
+    """Run inference on already-decoded 16 kHz mono samples (shared body)."""
     duration_seconds = len(audio) / 16000
     last_progress = 0.0
 
@@ -325,7 +344,11 @@ def transcribe(
         vad_parameters={"min_silence_duration_ms": 400},
         no_speech_threshold=0.6,
         condition_on_previous_text=False,
-        beam_size=5,
+        # Greedy decoding is far faster than beam search for subtitle STT
+        # and, with temperature 0, deterministic; word timestamps are unused.
+        beam_size=1,
+        temperature=0.0,
+        word_timestamps=False,
     )
     out: list[dict[str, Any]] = []
     last_text = ""
@@ -340,3 +363,53 @@ def transcribe(
         last_text = text
         out.append({"start": float(seg.start), "end": float(seg.end), "text": text})
     return out
+
+
+def transcribe(
+    audio_path: Path,
+    *,
+    language: str = "zh",
+    size: str | None = None,
+    device: str | None = None,
+    compute: str | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Transcribe one audio file. Timestamps are relative to the file start."""
+    audio = _decode_audio(audio_path)
+    return _transcribe_samples(
+        audio,
+        language=language,
+        size=size,
+        device=device,
+        compute=compute,
+        progress=progress,
+    )
+
+
+def transcribe_window(
+    audio_path: Path,
+    *,
+    start: float = 0.0,
+    duration: float | None = None,
+    language: str = "zh",
+    size: str | None = None,
+    device: str | None = None,
+    compute: str | None = None,
+    progress: Callable[[float], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Transcribe one window of an already-extracted WAV, without slicing it.
+
+    Decodes only [start, start + duration) straight from the full audio, so
+    STT no longer writes a per-chunk WAV with FFmpeg and then decodes that
+    file a second time. Returned timestamps are relative to the window start.
+    The Whisper model stays cached across calls (see get_model()).
+    """
+    audio = _decode_audio(audio_path, start=start, duration=duration)
+    return _transcribe_samples(
+        audio,
+        language=language,
+        size=size,
+        device=device,
+        compute=compute,
+        progress=progress,
+    )

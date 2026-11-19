@@ -283,7 +283,9 @@ class TranslationRetryTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(complete.await_count, 2)
+        # All 31 lines share one identical source sentence, so only one
+        # representative is translated and the rest reuse its translation.
+        self.assertEqual(complete.await_count, 1)
         self.assertEqual(update_segment.call_count, len(segments))
 
     def test_invalid_language_output_is_retried_in_smaller_batches(self) -> None:
@@ -1054,6 +1056,10 @@ class TTSFailureTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in sleep.await_args_list], [1.0, 2.0])
 
     def test_voice_synthesis_uses_bounded_parallel_workers(self) -> None:
+        # Edge concurrency is bounded inside synthesize_one (module-level
+        # semaphore held only around Edge network calls, never through local
+        # ffprobe/FFmpeg normalisation), so measure overlapping Edge calls
+        # rather than overlapping synthesize_one calls.
         segments = [
             {
                 "id": idx + 1,
@@ -1074,9 +1080,10 @@ class TTSFailureTests(unittest.TestCase):
             maximum_active = max(maximum_active, active)
             await asyncio.sleep(0.005)
             active -= 1
-            return "tts/segment.mp3", 1.0
+            return True
 
         with (
+            tempfile.TemporaryDirectory() as temp_dir,
             patch.object(tts_pipeline, "get_settings", return_value={}),
             patch.object(tts_pipeline, "get_segments", return_value=segments),
             patch.object(
@@ -1084,7 +1091,17 @@ class TTSFailureTests(unittest.TestCase):
                 "get_speakers",
                 return_value=[{"id": "spk_male", "label": "Speaker", "gender": "male"}],
             ),
-            patch.object(tts_pipeline, "synthesize_one", side_effect=synthesize),
+            patch.object(tts_pipeline, "tts_dir", return_value=Path(temp_dir)),
+            patch.object(tts_pipeline, "rel_path", return_value="tts/segment.wav"),
+            patch.object(tts_pipeline.tts_edge, "available", return_value=True),
+            patch.object(
+                tts_pipeline.tts_edge,
+                "synthesize",
+                new_callable=AsyncMock,
+                side_effect=synthesize,
+            ),
+            patch.object(tts_pipeline.media, "clip_duration", return_value=1.0),
+            patch.object(tts_pipeline.media, "normalize_speech", return_value=True),
             patch.object(tts_pipeline, "update_segment"),
         ):
             asyncio.run(tts_pipeline.run({"id": "prj_1234567890"}, AsyncMock()))

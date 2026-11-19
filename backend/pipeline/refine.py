@@ -160,15 +160,33 @@ async def run(project: dict, report: Reporter) -> None:
 
     total = len(segments)
     done = 0
-    ranges = [(start, min(total, start + BATCH)) for start in range(0, total, BATCH)]
+    # Identical (Chinese source, Khmer draft) pairs refine identically: keep
+    # one representative per pair and copy its refined text to the duplicates
+    # instead of paying an LLM batch for each repeated line.
+    representatives: list[dict] = []
+    dup_map: dict[int, list[dict]] = {}
+    seen_pair: dict[tuple[str, str], dict] = {}
+    for seg in segments:
+        key = (
+            (seg.get("text_zh") or "").strip(),
+            (seg.get("text_km_final") or seg.get("text_km_draft") or "").strip(),
+        )
+        rep = seen_pair.get(key)
+        if rep is None:
+            seen_pair[key] = seg
+            representatives.append(seg)
+        else:
+            dup_map.setdefault(rep["idx"], []).append(seg)
+
+    ranges = [(start, min(len(representatives), start + BATCH)) for start in range(0, len(representatives), BATCH)]
     concurrency = min(
-        config.LLM_BATCH_CONCURRENCY,
-        2 if (settings.get("llm_provider") or "").lower() == "ollama" else config.LLM_BATCH_CONCURRENCY,
+        config.LLM_CONCURRENCY,
+        2 if (settings.get("llm_provider") or "").lower() == "ollama" else config.LLM_CONCURRENCY,
     )
     semaphore = asyncio.Semaphore(concurrency)
 
     async def refine_range(start: int, end: int):
-        batch = segments[start:end]
+        batch = representatives[start:end]
         if batch:
             first = positions[batch[0]["idx"]]
             last = positions[batch[-1]["idx"]] + 1
@@ -202,6 +220,7 @@ async def run(project: dict, report: Reporter) -> None:
     try:
         for task in asyncio.as_completed(tasks):
             batch, refined = await task
+            resolved_dups = 0
             for seg in batch:
                 original = seg.get("text_km_final") or seg.get("text_km_draft") or ""
                 if refined:
@@ -222,8 +241,26 @@ async def run(project: dict, report: Reporter) -> None:
                 if text != original:
                     add_version(seg["id"], "refine", text)
                 seg["text_km_final"] = text
-            done += len(batch)
-            await report(done / total * 100 if total else 100)
+                # Duplicates share this representative's refined text.
+                for dup in dup_map.get(seg["idx"], []):
+                    dup_original = dup.get("text_km_final") or dup.get("text_km_draft") or ""
+                    dup_fields = {"text_km_final": text, "refined": 1}
+                    if text != (dup.get("text_km_final") or ""):
+                        dup_fields.update(tts_path=None, tts_duration=None, tts_status="pending")
+                        clear_segment_flags(dup["id"])
+                    if any(dup.get(key) != value for key, value in dup_fields.items()):
+                        update_segment(dup["id"], **dup_fields)
+                    if text != dup_original:
+                        add_version(dup["id"], "refine", text)
+                    dup["text_km_final"] = text
+                    resolved_dups += 1
+            done += len(batch) + resolved_dups
+            await report(
+                done / total * 100 if total else 100,
+                items_done=done,
+                items_total=total,
+                substage="AI refinement",
+            )
     except BaseException:
         for task in tasks:
             if not task.done():

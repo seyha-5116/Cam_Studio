@@ -33,6 +33,7 @@ import jobs
 from pipeline.base import exports_dir, preview_dir, project_dir, style_text
 from pipeline import diarize as diarize_pipeline
 from pipeline.verify import (
+    FOREIGN_SCRIPT_RE,
     TRANSLATION_FLAG_KINDS,
     coverage_of,
     refresh_basic_flags,
@@ -1539,6 +1540,8 @@ async def repair_translation_issues(project_id: str) -> dict[str, Any]:
         )
 
     segments = [s for s in db.get_segments(project_id) if not s.get("non_dialogue")]
+    # Refresh first: target selection must use current flags, not stale ones.
+    refresh_basic_flags(project_id, segments)
     flags = db.get_flags(project_id)
     flagged_ids = {
         flag.get("segment_id")
@@ -1632,6 +1635,7 @@ async def repair_translation_issues(project_id: str) -> dict[str, Any]:
 
     changed_ids: set[int] = set()
     reviewed_ids: set[int] = set()
+    passed_ids: set[int] = set()  # LLM "pass" verdicts: exempt from re-flagging below
     for segment in targets:
         verdict = decisions.get(segment["id"])
         if not verdict:
@@ -1642,7 +1646,17 @@ async def repair_translation_issues(project_id: str) -> dict[str, Any]:
         if action == "pass" and valid_khmer(original):
             db.clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
             reviewed_ids.add(segment["id"])
-        elif action == "fix" and valid_khmer(candidate):
+            passed_ids.add(segment["id"])
+        elif action == "fix":
+            # Do not discard a fix solely because it still contains foreign
+            # script on first check: strip the foreign characters and accept
+            # the cleaned line if it is valid Khmer. Only a candidate that is
+            # still invalid after cleanup keeps its flag.
+            cleaned = FOREIGN_SCRIPT_RE.sub("", candidate).strip()
+            accepted = candidate if valid_khmer(candidate) else (cleaned if valid_khmer(cleaned) else "")
+            if not accepted:
+                continue
+            candidate = accepted
             db.clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
             reviewed_ids.add(segment["id"])
             if candidate != original:
@@ -1661,7 +1675,14 @@ async def repair_translation_issues(project_id: str) -> dict[str, Any]:
                 segment["tts_status"] = "pending"
                 changed_ids.add(segment["id"])
 
-    refresh_basic_flags(project_id, segments)
+    # Re-run the deterministic checks on the new text, but do not re-add the
+    # numbers/glossary flags the LLM just reviewed and passed: that was the
+    # pass -> re-add loop that kept repaired segments blocked forever.
+    refresh_basic_flags(
+        project_id,
+        segments,
+        exempt={segment_id: {"numbers", "glossary"} for segment_id in passed_ids},
+    )
     reprocess_started = False
     if changed_ids:
         db.update_project(project_id, status="ready", export_path=None, error=None)
@@ -2149,6 +2170,13 @@ def _render_audio_track(
     chunk_count = math.ceil(duration / RENDER_CHUNK_SECONDS)
     volume = max(0.0, min(1.0, background_volume))
     windows = _speech_windows(clips)
+    # Measure any missing clip duration once here, not once per audio
+    # chunk the clip spans (a clip can span many 60s chunks).
+    for segment, path in clips:
+        if not segment.get("tts_duration"):
+            measured = media.clip_duration(path)
+            if measured:
+                segment["tts_duration"] = measured
 
     for chunk_index in range(chunk_count):
         chunk_start = chunk_index * RENDER_CHUNK_SECONDS
@@ -2197,8 +2225,6 @@ def _render_audio_track(
             segment_end = float(segment["end"])
             slot = max(0.5, segment_end - segment_start)
             tts_duration = segment.get("tts_duration")
-            if not tts_duration or float(tts_duration) <= 0:
-                tts_duration = media.clip_duration(path)
             if not tts_duration or float(tts_duration) <= 0:
                 raise RuntimeError(
                     f"Could not measure synthesized audio for segment {segment['idx'] + 1}."
@@ -2311,6 +2337,51 @@ def _render_audio_track(
     if not audio_track.is_file() or audio_track.stat().st_size <= 44:
         raise RuntimeError("The mixed Khmer audio track is empty.")
     return audio_track
+
+
+_VIDEO_ENCODER_CACHE: dict[str, list[str]] = {}
+
+
+def _has_nvidia_gpu() -> bool:
+    """True when nvidia-smi reports at least one GPU (NVENC candidate)."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5
+        )
+        return proc.returncode == 0 and bool((proc.stdout or "").strip())
+    except Exception:
+        return False
+
+
+def _video_encoder_args(ffmpeg: str) -> list[str]:
+    """Video encoder args for re-encode exports (cached per ffmpeg binary).
+
+    config.RENDER_HWACCEL="auto" uses h264_nvenc when the ffmpeg build
+    offers it AND an NVIDIA GPU is present, else libx264 -preset veryfast.
+    "nvenc" forces NVENC when the build offers it (GPU check still applies
+    under "auto" only); anything else always uses libx264. Stream-copy
+    (no video filter / no re-encode) is decided by the caller and untouched.
+    """
+    cached = _VIDEO_ENCODER_CACHE.get(ffmpeg)
+    if cached is not None:
+        return list(cached)
+    libx264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+    args = libx264
+    if config.RENDER_HWACCEL in {"auto", "nvenc"}:
+        try:
+            encoders = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                capture_output=True, text=True, timeout=15,
+            )
+            has_nvenc = "h264_nvenc" in (encoders.stdout or "")
+        except Exception:
+            has_nvenc = False
+        if has_nvenc and (
+            config.RENDER_HWACCEL == "nvenc" or _has_nvidia_gpu()
+        ):
+            args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+    _VIDEO_ENCODER_CACHE[ffmpeg] = args
+    return list(args)
 
 
 def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
@@ -2570,7 +2641,7 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
                 if vf:
                     args.extend(["-vf", ",".join(vf)])
             if use_complex_video or vf:
-                args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+                args.extend(_video_encoder_args(ffmpeg))
             else:
                 args.extend(["-c:v", "copy"])
             args.extend(
@@ -2765,7 +2836,14 @@ def _export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
     coverage = coverage_of(segments)
     missing = sum(1 for seg in spoken if not valid_khmer(seg.get("text_km_final")))
     translation_issues = translation_issue_count(db.get_flags(project_id), spoken)
+    export_warning = None
     if missing or coverage < 1.0 or translation_issues:
+        export_warning = (
+            f"Exported with override: {missing} segment(s) missing/invalid Khmer, "
+            f"{translation_issues} flagged translation issue(s), "
+            f"coverage {coverage*100:.1f}%."
+        )
+    if (missing or coverage < 1.0 or translation_issues) and not body.override_coverage:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -2923,7 +3001,7 @@ def _export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
     return {
         "ok": True,
         "files": files,
-        "warning": None,
+        "warning": export_warning,
         "video_rendered": bool(made_mp4),
         "coverage": coverage,
         "flags": db.get_flags(project_id),

@@ -15,7 +15,10 @@ async def complete(
     api_key: str,
     model: str = "claude-haiku-5-5",
     timeout: float = 60,
+    client: httpx.AsyncClient | None = None,
 ) -> str | None:
+    """Call Claude. Pass a shared ``client`` to reuse one connection/session
+    across many batch calls (providers/llm.py does this)."""
     if not api_key:
         raise LLMError("auth", "មិនទាន់មាន Claude API key។")
     payload: dict = {
@@ -25,17 +28,23 @@ async def complete(
     }
     if system:
         payload["system"] = system
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        if client is not None:
             res = await client.post(
-                ENDPOINT,
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                },
-                json=payload,
+                ENDPOINT, headers=headers, json=payload, timeout=timeout
             )
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as owned:
+                res = await owned.post(
+                    ENDPOINT,
+                    headers=headers,
+                    json=payload,
+                )
     except httpx.HTTPError as exc:
         raise LLMError("network", f"មិនអាចភ្ជាប់ទៅ Claude បានទេ: {exc}") from exc
     if res.status_code >= 400:

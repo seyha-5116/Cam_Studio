@@ -23,18 +23,81 @@ DEMO_ENABLED = os.getenv("DEMO", "").strip() in {"1", "true", "yes", "on"}
 MAX_SOURCE_MB = int(os.getenv("MAX_SOURCE_MB", "4096"))
 
 # STT defaults (overridable from settings).
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
-WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
-WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "int8")
+def _default_whisper_model() -> str:
+    """Hardware-aware Whisper default: "small" on CPU, "large-v3-turbo" on GPU.
 
-CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "300"))
+    Mirrors the recommend_whisper() VRAM tiers in utils/estimate.py (>=6 GiB
+    is the tier that comfortably fits a large model); large-v3-turbo is
+    smaller/faster than large-v3, so the >=6 GiB tier applies to it. Uses
+    nvidia-smi only (no torch import at config load); any failure -> "small".
+    """
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        vram_mb = float((proc.stdout or "").strip().splitlines()[0])
+        if vram_mb >= 6 * 1024:
+            return "large-v3-turbo"
+    except Exception:
+        pass
+    return "small"
+
+
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "") or _default_whisper_model()
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto")
+# "auto" resolves per device in providers/stt.py: float16 on CUDA, int8 on CPU.
+WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
+# Per-chunk inference timeout (seconds) for one STT chunk in pipeline/stt.py.
+STT_TIMEOUT_SECONDS = int(os.getenv("STT_TIMEOUT_SECONDS", "1800"))
+
+CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "120"))
 CHUNK_OVERLAP = float(os.getenv("CHUNK_OVERLAP", "5"))
 
 # Keep translation, refinement, verification, and their estimates in sync.
 LLM_BATCH_SIZE = 30
-# Keep independent translation/refinement batches in flight together. The LLM
+# Max LLM batch requests in flight at once (translate/refine/verify). The LLM
 # provider token bucket still enforces the user's configured RPM and burst.
-LLM_BATCH_CONCURRENCY = max(1, min(4, int(os.getenv("LLM_BATCH_CONCURRENCY", "3"))))
+# Env LLM_CONCURRENCY wins; LLM_BATCH_CONCURRENCY is the legacy name.
+LLM_CONCURRENCY = max(
+    1,
+    min(
+        8,
+        int(
+            os.getenv("LLM_CONCURRENCY")
+            or os.getenv("LLM_BATCH_CONCURRENCY", "4")
+        ),
+    ),
+)
+LLM_BATCH_CONCURRENCY = LLM_CONCURRENCY
+
+# Max Edge TTS segments synthesised concurrently. Edge rate-limits may force
+# this back down (e.g. to 4) — lower it via env, do not hardcode in tts.py.
+TTS_CONCURRENCY = max(1, min(16, int(os.getenv("TTS_CONCURRENCY", "8"))))
+# Completed TTS segments are checkpointed to SQLite in batches of this size
+# (flushed early on quota/cancel/stage end) instead of one write per segment.
+TTS_DB_BATCH_SIZE = max(1, int(os.getenv("TTS_DB_BATCH_SIZE", "8")))
+
+# Timing-stage ffprobe concurrency (one probe per unmeasured clip).
+TIMING_CONCURRENCY = max(1, min(16, int(os.getenv("TIMING_CONCURRENCY", "8"))))
+
+# Ingest fast-path: when a trusted duration is already known (URL preview
+# metadata or a previous probe stored on the project) and the source file is
+# already local, skip the ffprobe subprocess and use the known duration.
+INGEST_FAST_PATH = os.getenv("INGEST_FAST_PATH", "1").strip() in {"1", "true", "yes", "on"}
+
+# Render video encoder: "auto" uses h264_nvenc when an NVIDIA GPU + nvenc
+# build are detected, else libx264 -preset veryfast; "nvenc" forces NVENC
+# (falls back to libx264 if unavailable); "off" always uses libx264.
+RENDER_HWACCEL = os.getenv("RENDER_HWACCEL", "auto").strip().lower() or "auto"
+
+# Per-stage soft timeout (seconds) for the jobs.py watchdog: only logs a
+# warning while a stage is still running past this age, never kills it.
+STAGE_SOFT_TIMEOUT_SECONDS = max(60, int(os.getenv("STAGE_SOFT_TIMEOUT_SECONDS", "1800")))
 
 # Back-translation verification via the configured LLM.
 VERIFY_LLM = os.getenv("VERIFY_LLM", "1").strip() in {"1", "true", "yes", "on"}

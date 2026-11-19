@@ -22,6 +22,7 @@ from db import (
 from pipeline.demo_data import STAGES
 from providers import llm
 from providers.llm_errors import LLMError
+from providers.tts_edge import TTSRateLimitError
 from utils.title import clean_title
 
 STAGE_KEYS = [s["key"] for s in STAGES]
@@ -176,7 +177,7 @@ def cooldown_remaining(project_id: str) -> int:
     """Seconds until a provider-requested cooldown ends, or zero if not cooling down."""
     job = get_job_state(project_id) or {}
     retry_at = job.get("retry_at")
-    if job.get("error") != "LLM_QUOTA" or retry_at is None:
+    if job.get("error") not in {"LLM_QUOTA", "TTS_QUOTA"} or retry_at is None:
         return 0
     return max(0, int(float(retry_at) - time.time() + 0.999))
 
@@ -208,6 +209,24 @@ def _pause(
         stage_states=states,
         error=message,
     )
+
+
+async def _stage_watchdog(stage_key: str, project_id: str, started: float) -> None:
+    """Soft-timeout log for a long-running stage.
+
+    Logs a warning every STAGE_SOFT_TIMEOUT_SECONDS while the stage is still
+    running so a stuck stage is visible in logs. It never interrupts,
+    cancels, or kills anything.
+    """
+    while True:
+        await asyncio.sleep(config.STAGE_SOFT_TIMEOUT_SECONDS)
+        LOGGER.warning(
+            "Stage %s for project %s still running after %ds "
+            "(soft timeout; stage not interrupted)",
+            stage_key,
+            project_id,
+            int(time.time() - started),
+        )
 
 
 async def run_pipeline(project_id: str) -> None:
@@ -319,6 +338,9 @@ async def run_pipeline(project_id: str) -> None:
                     persist()
 
             stage_started = time.time()
+            watchdog = asyncio.create_task(
+                _stage_watchdog(stage["key"], project_id, stage_started)
+            )
             try:
                 await stage_func(stage["key"])(project, report)
             except asyncio.CancelledError:
@@ -327,6 +349,27 @@ async def run_pipeline(project_id: str) -> None:
                 states[index]["pct"] = 0
                 set_job_state(project_id, stage=stage["key"], status="cancelled", error="cancelled")
                 update_project(project_id, status="cancelled", stage_states=states)
+                return
+            except TTSRateLimitError as exc:
+                # Same pause path as LLM quota errors, but for Edge TTS: the
+                # job pauses with TTS_QUOTA + retry_after instead of failing,
+                # so the user can resume once the quota recovers. Progress and
+                # per-segment tts_failed flags are preserved.
+                record_stage_timing(project_id, stage["key"], stage_started, time.time(), states[index].get("items_done"))
+                states[index]["status"] = "pending"
+                cooldown = (
+                    f" រង់ចាំប្រហែល {max(1, int(exc.retry_after))} វិនាទី មុនចុចបន្ត។"
+                    if exc.retry_after
+                    else ""
+                )
+                _pause(
+                    project_id,
+                    states,
+                    "TTS_QUOTA",
+                    "Edge TTS quota/rate limit អស់ហើយ។ គម្រោងត្រូវបានផ្អាក — "
+                    "ចុច បន្ត បន្ទាប់ពីរង់ចាំមួយសន្ទុះ។" + cooldown,
+                    retry_after=exc.retry_after,
+                )
                 return
             except LLMError as exc:
                 record_stage_timing(project_id, stage["key"], stage_started, time.time(), states[index].get("items_done"))
@@ -370,6 +413,9 @@ async def run_pipeline(project_id: str) -> None:
                     stage_states=states,
                 )
                 return
+            finally:
+                watchdog.cancel()
+                await asyncio.gather(watchdog, return_exceptions=True)
 
             record_stage_timing(project_id, stage["key"], stage_started, time.time(), states[index].get("items_done"))
             states[index]["status"] = "done"
@@ -502,7 +548,7 @@ def resume_interrupted() -> list[str]:
         retry_at = job.get("retry_at")
         cooldown_active = (
             status == "paused"
-            and job.get("error") == "LLM_QUOTA"
+            and job.get("error") in {"LLM_QUOTA", "TTS_QUOTA"}
             and retry_at is not None
             and float(retry_at) > time.time()
         )

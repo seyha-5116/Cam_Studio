@@ -67,7 +67,9 @@ export default function ProjectsPage() {
         filter === "all" ||
         (filter === "processing"
           ? project.status === "processing" || project.status === "queued"
-          : project.status === filter);
+          : filter === "ready"
+            ? project.status === "ready" || project.status === "exported"
+            : project.status === filter);
       const titleSearch = `${project.story_title || ""} ${project.title}`.toLowerCase();
       const matchesQuery = titleSearch.includes(query.trim().toLowerCase());
       return matchesFilter && matchesQuery;

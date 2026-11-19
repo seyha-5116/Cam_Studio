@@ -18,19 +18,31 @@ async def complete(
     api_key: str,
     model: str = "gemini-3.5-flash-lite",
     timeout: float = 45,
+    client: httpx.AsyncClient | None = None,
 ) -> str | None:
+    """Call Gemini. Pass a shared ``client`` to reuse one connection/session
+    across many batch calls (providers/llm.py does this); otherwise a
+    short-lived client is created per call as before."""
     if not api_key:
         raise LLMError("auth", "មិនទាន់មាន Gemini API key។")
     payload: dict = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        if client is not None:
             res = await client.post(
                 ENDPOINT.format(model=model),
                 params={"key": api_key},
                 json=payload,
+                timeout=timeout,
             )
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as owned:
+                res = await owned.post(
+                    ENDPOINT.format(model=model),
+                    params={"key": api_key},
+                    json=payload,
+                )
     except httpx.HTTPError as exc:
         raise LLMError("network", f"មិនអាចភ្ជាប់ទៅ Gemini បានទេ: {exc}") from exc
     if res.status_code >= 400:

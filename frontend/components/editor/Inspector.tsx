@@ -89,8 +89,8 @@ export function Inspector({
         <div className="grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[0.03] text-white/35">
           <Wand2 size={19} />
         </div>
-        <div className="mt-3 font-khmer text-[13px] text-white/60">ជ្រើសប្រយោគមួយ</div>
-        <p className="mt-1 max-w-[220px] font-khmer text-[11px] leading-relaxed text-white/30">
+        <div className="mt-3 font-khmer text-sm text-white/60">ជ្រើសប្រយោគមួយ</div>
+        <p className="mt-1 max-w-[220px] font-khmer text-xs leading-relaxed text-white/60">
           ចុចលើប្រយោគក្នុងបញ្ជី ឬ timeline ដើម្បីកែសម្រួលលម្អិត។
         </p>
       </div>
@@ -104,7 +104,7 @@ export function Inspector({
         <div className="relative flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <span
-              className="grid h-9 w-9 place-items-center rounded-xl border text-[11px] font-semibold"
+              className="grid h-9 w-9 place-items-center rounded-xl border text-xs font-semibold"
               style={{
                 borderColor: `${speaker?.color || "#34d399"}44`,
                 background: `${speaker?.color || "#34d399"}18`,
@@ -114,20 +114,20 @@ export function Inspector({
               {segment.idx + 1}
             </span>
             <div>
-              <div className="font-khmer text-[12.5px] font-medium text-white/85">ប្រយោគលម្អិត</div>
-              <div className="flex items-center gap-1.5 text-[9.5px] text-white/30">
-                <Clock3 size={9} />
+              <div className="font-khmer text-sm font-semibold text-white/85">ប្រយោគលម្អិត</div>
+              <div className="flex items-center gap-1.5 text-xs text-white/60">
+                <Clock3 size={11} />
                 {formatTime(segment.start, true)} – {formatTime(segment.end, true)}
               </div>
             </div>
           </div>
           <div className="flex items-center gap-1.5">
             {segment.refined ? (
-              <span className="chip chip-jade text-[8.5px]">Refined</span>
+              <span className="chip chip-jade text-xs">Refined</span>
             ) : (
-              <span className="chip text-[8.5px]">Draft</span>
+              <span className="chip text-xs">Draft</span>
             )}
-            {segment.locked && <span className="chip chip-gold text-[8.5px]">Locked</span>}
+            {segment.locked && <span className="chip chip-gold text-xs">Locked</span>}
           </div>
         </div>
       </div>
@@ -135,18 +135,18 @@ export function Inspector({
       <div className="space-y-4 p-4">
         <div>
           <div className="mb-1.5 flex items-center justify-between">
-            <span className="eyebrow text-[8.5px]">Source · ZH</span>
-            <span className="text-[9px] text-white/25">Mandarin</span>
+            <span className="eyebrow">Source · ZH</span>
+            <span className="text-xs text-white/60">Mandarin</span>
           </div>
-          <div className="rounded-xl border border-white/[0.06] bg-black/25 px-3 py-2.5 text-[11.5px] leading-relaxed text-white/45">
+          <div className="rounded-xl border border-white/[0.06] bg-black/25 px-3 py-2.5 text-xs leading-relaxed text-white/60">
             {segment.text_zh}
           </div>
         </div>
 
         <div>
           <div className="mb-1.5 flex items-center justify-between">
-            <span className="eyebrow text-[8.5px]">Khmer script</span>
-            <span className="text-[9px] text-white/25">
+            <span className="eyebrow">Khmer script</span>
+            <span className="text-xs text-white/60">
               {segment.locked ? "ចាក់សោ" : "កែបាន"}
             </span>
           </div>
@@ -156,7 +156,7 @@ export function Inspector({
             disabled={segment.locked}
             minHeight={86}
             placeholder="អត្ថបទខ្មែរ…"
-            className="text-[13px]"
+            className="text-sm"
           />
           <div className="mt-2 flex items-center gap-2">
             <AudioButton
@@ -175,6 +175,8 @@ export function Inspector({
             </button>
             <button
               onClick={() => onToggleLock(segment)}
+              title={segment.locked ? "ដោះសោ" : "ចាក់សោ"}
+              aria-label={segment.locked ? "ដោះសោ" : "ចាក់សោ"}
               className={cn(
                 "btn btn-ghost btn-sm ml-auto",
                 segment.locked && "border-gold-400/25 text-gold-400"
@@ -190,8 +192,8 @@ export function Inspector({
         <div>
           <div className="mb-2 flex items-center gap-1.5">
             <Sparkles size={12} className="text-gold-400" />
-            <span className="font-khmer text-[11.5px] text-white/60">Refine ភាសាខ្មែរ</span>
-            <span className="ml-auto chip text-[8.5px]">{refineMode}</span>
+            <span className="font-khmer text-sm text-white/60">Refine ភាសាខ្មែរ</span>
+            <span className="ml-auto chip text-xs">{refineMode}</span>
           </div>
           <div className="grid grid-cols-2 gap-1.5">
             {[
@@ -204,7 +206,7 @@ export function Inspector({
                 key={mode.id}
                 onClick={() => onRefineMode(mode.id)}
                 className={cn(
-                  "rounded-lg border px-2 py-1.5 font-khmer text-[10px] transition-all",
+                  "rounded-lg border px-2 py-1.5 font-khmer text-xs transition-all",
                   refineMode === mode.id
                     ? "border-gold-400/35 bg-gold-400/10 text-gold-400"
                     : "border-white/[0.07] bg-white/[0.02] text-white/40 hover:border-white/15 hover:text-white/70"
@@ -235,10 +237,10 @@ export function Inspector({
         <div>
           <div className="mb-2 flex items-center gap-1.5">
             <Volume2 size={12} className="text-emerald-300" />
-            <span className="font-khmer text-[11.5px] text-white/60">តួអង្គ & សំឡេង</span>
+            <span className="font-khmer text-sm text-white/60">តួអង្គ & សំឡេង</span>
             <Link
               href={`/projects/${projectId}/casting`}
-              className="ml-auto text-[9px] text-emerald-300/70 transition hover:text-emerald-200"
+              className="ml-auto text-xs text-emerald-300/80 transition hover:text-emerald-200"
             >
               ប្តូរ
             </Link>
@@ -246,39 +248,45 @@ export function Inspector({
           <select
             value={segment.speaker_id || ""}
             onChange={(event) => onSpeakerChange(segment, event.target.value)}
-            className="select text-[12px]"
+            className="select text-sm"
           >
             <option value="" disabled>
               ជ្រើសតួអង្គ
             </option>
             {speakers.map((spk) => (
               <option key={spk.id} value={spk.id}>
-                {spk.label} — {spk.voice.includes("Sreymom") ? "Srey mom" : "Piseth"}
+                {spk.label} — {spk.voice}
               </option>
             ))}
           </select>
-          <div className="mt-2 flex items-center justify-between rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2">
-            <div className="flex items-center gap-2">
+          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <span
-                className="h-2 w-2 rounded-full"
+                className="h-2 w-2 shrink-0 rounded-full"
                 style={{ background: speaker?.color, boxShadow: `0 0 8px ${speaker?.color}80` }}
               />
-              <div className="text-[10px] text-white/50">
-                {speaker?.label || "—"} · {speaker?.preset || "adult"}
+              <div
+                className="truncate text-xs text-white/60"
+                title={`${speaker?.label || "—"} · ${speaker?.voice || "—"}`}
+              >
+                {speaker?.label || "—"} · {speaker?.voice || "—"} ·{" "}
+                {speaker?.gender === "female" ? "ស្រី" : speaker?.gender === "male" ? "ប្រុស" : "—"} ·{" "}
+                {speaker?.preset || "adult"}
               </div>
             </div>
             <button
               onClick={previewSpeaker}
               disabled={!speaker || previewing}
-              className="btn btn-ghost btn-sm"
+              className="btn btn-ghost btn-sm shrink-0"
               title="សាកល្បងសំឡេង"
+              aria-label="សាកល្បងសំឡេង"
             >
               {previewing ? (
-                <Loader2 size={11} className="animate-spin" />
+                <Loader2 size={12} className="animate-spin" />
               ) : (
-                <Play size={11} />
+                <Play size={12} />
               )}
-              <span className="font-khmer text-[9.5px]">សាកល្បង</span>
+              <span className="font-khmer text-xs">សាកល្បង</span>
             </button>
           </div>
         </div>
@@ -293,23 +301,23 @@ export function Inspector({
             <BookOpen size={14} />
           </div>
           <div className="flex-1">
-            <div className="font-khmer text-[11px] text-white/65">វចនានុក្រមឈ្មោះ</div>
-            <div className="text-[9px] text-white/30">{glossaryCount} ពាក្យ</div>
+            <div className="font-khmer text-xs text-white/70">វចនានុក្រមឈ្មោះ</div>
+            <div className="text-xs text-white/60">{glossaryCount} ពាក្យ</div>
           </div>
-          <ArrowUpRight size={13} className="text-white/30" />
+          <ArrowUpRight size={13} className="text-white/60" />
         </button>
 
         <div className="grid grid-cols-2 gap-2">
           <div className="rounded-xl border border-white/[0.06] bg-black/20 px-2.5 py-2">
-            <div className="text-[8.5px] uppercase tracking-[0.14em] text-white/25">TTS</div>
-            <div className="mt-1 flex items-center gap-1 text-[10px] text-white/55">
-              <CheckCircle2 size={10} className="text-emerald-400" />
+            <div className="text-xs uppercase tracking-[0.14em] text-white/60">TTS</div>
+            <div className="mt-1 flex items-center gap-1 text-xs text-white/60">
+              <CheckCircle2 size={12} className="text-emerald-400" />
               {segment.tts_status === "ready" ? "Ready" : "Pending"}
             </div>
           </div>
           <div className="rounded-xl border border-white/[0.06] bg-black/20 px-2.5 py-2">
-            <div className="text-[8.5px] uppercase tracking-[0.14em] text-white/25">Duration</div>
-            <div className="mt-1 text-[10px] tabular-nums text-white/55">
+            <div className="text-xs uppercase tracking-[0.14em] text-white/60">Duration</div>
+            <div className="mt-1 text-xs tabular-nums text-white/60">
               {(segment.end - segment.start).toFixed(2)}s
             </div>
           </div>

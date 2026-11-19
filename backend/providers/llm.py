@@ -13,6 +13,8 @@ from typing import Any
 from providers import llm_claude, llm_gemini, llm_ollama
 from providers.llm_errors import LLMError
 
+import httpx
+
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 CACHE_DIR = DATA_DIR / "llm_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -21,6 +23,27 @@ DEFAULT_RPM = {"gemini": 12.0, "claude": 40.0, "ollama": 120.0}
 DEFAULT_BURST = {"gemini": 3, "claude": 5, "ollama": 8}
 
 _BUCKETS: dict[str, dict[str, float]] = {}
+
+# One shared httpx client per provider per event loop, reused across all
+# batched translate/refine/verify calls so thousands of segments do not pay
+# a fresh connection + TLS handshake per LLM request. Keyed by event loop
+# because a client created on a dead loop must never be reused.
+_SHARED_CLIENTS: dict[tuple[str, int], httpx.AsyncClient] = {}
+
+
+def _shared_client(provider: str) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    key = (provider, id(loop))
+    client = _SHARED_CLIENTS.get(key)
+    if client is None or client.is_closed:
+        # Drop clients bound to other (possibly closed) loops; httpx pools
+        # hold no explicit loop reference, but a stale pool can keep dead
+        # sockets, so one live client per loop is the safe rule.
+        for old_key in [k for k in _SHARED_CLIENTS if k[0] == provider]:
+            _SHARED_CLIENTS.pop(old_key, None)
+        client = httpx.AsyncClient()
+        _SHARED_CLIENTS[key] = client
+    return client
 
 
 def _model(settings: dict[str, Any]) -> str:
@@ -88,13 +111,16 @@ async def _acquire(provider: str, settings: dict[str, Any]) -> None:
 async def _call(prompt: str, system: str | None, settings: dict[str, Any]) -> str | None:
     provider = (settings.get("llm_provider") or "demo").lower()
     model = _model(settings)
+    client = _shared_client(provider)
     if provider == "gemini" and settings.get("gemini_api_key"):
         return await llm_gemini.complete(
-            prompt, system, api_key=settings["gemini_api_key"], model=model
+            prompt, system, api_key=settings["gemini_api_key"], model=model,
+            client=client,
         )
     if provider == "claude" and settings.get("claude_api_key"):
         return await llm_claude.complete(
-            prompt, system, api_key=settings["claude_api_key"], model=model
+            prompt, system, api_key=settings["claude_api_key"], model=model,
+            client=client,
         )
     if provider == "ollama":
         return await llm_ollama.complete(
@@ -102,6 +128,7 @@ async def _call(prompt: str, system: str | None, settings: dict[str, Any]) -> st
             system,
             base_url=settings.get("ollama_url", "http://127.0.0.1:11434"),
             model=model,
+            client=client,
         )
     return None
 

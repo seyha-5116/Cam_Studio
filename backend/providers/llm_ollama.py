@@ -13,17 +13,22 @@ async def complete(
     base_url: str = "http://127.0.0.1:11434",
     model: str = "qwen2.5:7b",
     timeout: float = 90,
+    client: httpx.AsyncClient | None = None,
 ) -> str | None:
+    """Call Ollama. Pass a shared ``client`` to reuse one connection/session
+    across many batch calls (providers/llm.py does this)."""
     messages = []
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
+    url = f"{base_url.rstrip('/')}/api/chat"
+    body = {"model": model, "messages": messages, "stream": False}
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            res = await client.post(
-                f"{base_url.rstrip('/')}/api/chat",
-                json={"model": model, "messages": messages, "stream": False},
-            )
+        if client is not None:
+            res = await client.post(url, json=body, timeout=timeout)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as owned:
+                res = await owned.post(url, json=body)
     except httpx.HTTPError as exc:
         raise LLMError("network", f"មិនអាចភ្ជាប់ទៅ Ollama បានទេ: {exc}") from exc
     if res.status_code >= 400:
