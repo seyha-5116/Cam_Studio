@@ -25,8 +25,11 @@ const NAV = [
 ];
 
 function engineState(health: Health | null, offline: boolean) {
-  if (offline || !health) {
+  if (offline) {
     return { ready: false, label: "API មិនភ្ជាប់", chip: "chip-rose", dot: "bg-rose-400" };
+  }
+  if (!health) {
+    return { ready: false, label: "កំពុងពិនិត្យ", chip: "chip-gold", dot: "bg-amber-400" };
   }
   // ffprobe is optional: media.probe_duration falls back to ffmpeg parsing.
   const core = health.ffmpeg && health.faster_whisper && health.edge_tts;
@@ -52,7 +55,7 @@ function usePageLabel(pathname: string) {
   if (pathname.includes("/processing")) return "កំពុងដំណើរការ";
   if (pathname.includes("/export")) return "នាំចេញ";
   if (pathname.startsWith("/projects")) return "គម្រោង";
-  return "KhmerDub";
+  return "CamDub Studio";
 }
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -128,6 +131,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, [open]);
 
+  const loadingHealth = !health && !offline;
+
   const EngineCard = (
     <div className="engine-card rounded-2xl border border-white/8 bg-white/[0.03] p-3.5">
       <div className="flex items-center justify-between">
@@ -138,17 +143,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </span>
       </div>
       <div className="mt-2 flex flex-wrap gap-1.5">
-        <span className={cn("chip text-[11px]", health?.edge_tts ? "chip-jade" : "chip-rose")}>
-          សំឡេង {health?.edge_tts ? "រួច" : "ខ្វះ"}
+        <span className={cn("chip text-[11px]", !health ? "chip-gold" : health.edge_tts ? "chip-jade" : "chip-rose")}>
+          សំឡេង {!health ? "…" : health.edge_tts ? "រួច" : "ខ្វះ"}
         </span>
-        <span className={cn("chip text-[11px]", health?.ffmpeg ? "chip-jade" : "chip-rose")}>
-          FFmpeg {health?.ffmpeg ? "រួច" : "ខ្វះ"}
+        <span className={cn("chip text-[11px]", !health ? "chip-gold" : health.ffmpeg ? "chip-jade" : "chip-rose")}>
+          FFmpeg {!health ? "…" : health.ffmpeg ? "រួច" : "ខ្វះ"}
         </span>
-        <span className={cn("chip text-[11px]", health?.faster_whisper ? "chip-jade" : "chip-rose")}>
-          Whisper {health?.faster_whisper ? "រួច" : "ខ្វះ"}
+        <span className={cn("chip text-[11px]", !health ? "chip-gold" : health.faster_whisper ? "chip-jade" : "chip-rose")}>
+          Whisper {!health ? "…" : health.faster_whisper ? "រួច" : "ខ្វះ"}
         </span>
-        <span className={cn("chip text-[11px]", health?.llm_live ? "chip-jade" : "chip-rose")}>
-          AI {health?.llm_live ? "រួច" : "ខ្វះ"}
+        <span className={cn("chip text-[11px]", !health ? "chip-gold" : health.llm_live ? "chip-jade" : "chip-rose")}>
+          AI {!health ? "…" : health.llm_live ? "រួច" : "ខ្វះ"}
         </span>
       </div>
       <Link
@@ -162,8 +167,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   const blockers = health?.start_blockers || health?.required_failures || [];
-  const SetupCard =
-    !offline && engine.ready ? null : (
+  const SetupCard = loadingHealth ? (
+    <div className="mt-3 rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] p-3.5">
+      <div className="font-khmer text-[12.5px] font-medium text-amber-100">
+        កំពុងពិនិត្យស្ថានភាព backend…
+      </div>
+    </div>
+  ) : !offline && engine.ready ? null : (
       <div className="mt-3 rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] p-3.5">
         <div className="font-khmer text-[12.5px] font-medium text-amber-100">
           {offline ? "Backend មិនភ្ជាប់" : "ត្រូវការដំឡើងបន្ថែម"}
@@ -241,7 +251,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {SetupCard}
         </div>
         <div className="mt-3 flex items-center justify-between px-1 text-[10px] text-white/25">
-          <span>KhmerDub v1.0</span>
+          <span>CamDub Studio v1.0</span>
           <span>ស្ទូឌីយោក្នុងម៉ាស៊ីន</span>
         </div>
       </aside>

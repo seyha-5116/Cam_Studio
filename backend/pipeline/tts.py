@@ -7,6 +7,7 @@ import logging
 import random
 import re
 from pathlib import Path
+from typing import Any
 
 import config
 from db import (
@@ -55,11 +56,62 @@ def _edge_sem() -> asyncio.Semaphore:
         sem = asyncio.Semaphore(config.TTS_CONCURRENCY)
         _EDGE_SEMS[id(loop)] = sem
     return sem
+
+
+class _AdaptiveGate:
+    """Per-run in-flight limiter whose ceiling halves when timeouts pile up.
+
+    Unlike the fixed process-wide Edge semaphore, this gate is created per
+    TTS run and its limit can shrink: on a slow connection N parallel Edge
+    calls all time out together, so after every
+    config.TTS_TIMEOUTS_BEFORE_SLOWDOWN timeouts the ceiling halves
+    (8 -> 4 -> 2 -> 1) instead of hammering the endpoint at full load.
+    Workers acquire the gate BEFORE the per-segment deadline starts, so
+    queue time never counts against a segment's timeout budget — the old
+    code wrapped synthesize_one (semaphore wait included) in wait_for(),
+    so segments still waiting for a slot timed out without ever calling
+    Edge at all.
+    """
+
+    def __init__(self, initial: int):
+        self.limit = max(1, int(initial))
+        self.in_flight = 0
+        self._cond = asyncio.Condition()
+
+    @property
+    def current_limit(self) -> int:
+        return self.limit
+
+    async def acquire(self) -> None:
+        async with self._cond:
+            while self.in_flight >= max(1, self.limit):
+                await self._cond.wait()
+            self.in_flight += 1
+
+    async def release(self) -> None:
+        async with self._cond:
+            self.in_flight = max(0, self.in_flight - 1)
+            self._cond.notify_all()
+
+    async def reduce(self) -> int:
+        """Halve the ceiling (floor 1). Returns the new limit."""
+        async with self._cond:
+            if self.limit > 1:
+                self.limit = max(1, self.limit // 2)
+            self._cond.notify_all()
+            return self.limit
 TTS_MAX_ATTEMPTS = 5
-# Per-segment deadline: a single line must never hang the stage (the
-# previously observed 1:03:43 stall). Retries inside synthesize_one are cut
-# short by the wait_for() in worker().
-TTS_SEGMENT_TIMEOUT = 120.0
+# Pause (seconds) before the worker's one retry of a timed-out segment.
+TTS_TIMEOUT_RETRY_DELAY = 5.0
+# Per-segment deadline (seconds) from config: a single line must never hang
+# the stage (the previously observed 1:03:43 stall). Retries inside
+# synthesize_one are cut short by the wait_for() in worker().
+# Was a hardcoded 120s — but the per-call Edge timeout was only 20s, so a
+# segment burned its whole budget on 4-5 futile 20s attempts and timed out
+# before a retry could succeed. The deadline is now 300s by default (see
+# TTS_SEGMENT_TIMEOUT_SECONDS) and the per-call timeout is 60s, so retries
+# inside one segment can actually finish on a slow connection.
+TTS_SEGMENT_TIMEOUT = float(config.TTS_SEGMENT_TIMEOUT_SECONDS)
 # Retry backoff for transient Edge failures: exponential from a 5s base,
 # capped at 120s, plus jitter; a server Retry-After is honoured up to the cap.
 TTS_BACKOFF_BASE = 5.0
@@ -136,17 +188,33 @@ async def _edge_attempts(
     rate: str,
     pitch: str,
     idx: int = -1,
+    sem: asyncio.Semaphore | None = None,
 ) -> tuple[bool, TTSError | None]:
     """Edge synthesis attempts only (network, no probing/normalising).
 
     Returns (ok, last_error). Retries transient failures with the P0
     exponential backoff; permanent errors fail fast after one attempt.
+    The semaphore is taken per Edge attempt and released during the
+    backoff sleep between attempts: holding a slot through a 5–120s
+    sleep would serialize the whole stage on failing segments (8 slots,
+    thousands of segments = hours).
     """
     last_error: TTSError | None = None
+    # One Edge call gets a full per-call deadline (config
+    # TTS_EDGE_CALL_TIMEOUT_SECONDS, 60s by default). The old code used
+    # tts_edge.synthesize()'s 20s default, so on a slow connection every
+    # attempt died at 20s and the segment burned its whole budget retrying.
+    call_timeout = float(config.TTS_EDGE_CALL_TIMEOUT_SECONDS)
     for attempt in range(TTS_MAX_ATTEMPTS):
-        ok = await tts_edge.synthesize(
-            text, voice, mp3, rate=rate, pitch=pitch
-        )
+        if sem is None:
+            ok = await tts_edge.synthesize(
+                text, voice, mp3, rate=rate, pitch=pitch, timeout=call_timeout
+            )
+        else:
+            async with sem:
+                ok = await tts_edge.synthesize(
+                    text, voice, mp3, rate=rate, pitch=pitch, timeout=call_timeout
+                )
         if ok:
             return True, None
         last_error = getattr(tts_edge, "last_error", None)
@@ -185,6 +253,33 @@ async def _normalize_result(
     return rel_path(project_id, mp3), duration
 
 
+_TTS_SAFE_MESSAGES: dict[str, str] = {
+    "rate_limited": "Edge TTS quota/rate limit អស់ហើយ។ សូមរង់ចាំមួយសន្ទុះ រួចព្យាយាមម្ដងទៀត។",
+    "network": "មិនអាចភ្ជាប់ទៅ Edge TTS បានទេ (បណ្ដាញ/អ៊ីនធឺណិត)។ សូមពិនិត្យអ៊ីនធឺណិត ឬ firewall រួចព្យាយាមម្ដងទៀត។",
+    "timeout": "Edge TTS មិនឆ្លើយតបទាន់ពេល (timeout)។ សូមពិនិត្យអ៊ីនធឺណិត រួចព្យាយាមម្ដងទៀត។",
+    "invalid": "Edge TTS បានបដិសេធសំណើ (សំឡេង ឬអត្ថបទមិនត្រឹមត្រូវ)។ សូមពិនិត្យការកំណត់សំឡេងក្នុង Settings។",
+}
+
+
+def _safe_tts_error(last_error: TTSError | None) -> TTSError:
+    """Map a typed Edge failure to a safe, user-facing Khmer error.
+
+    The raw exception may contain a websocket URL with ephemeral tokens
+    (see providers/tts_edge.py), so it must never reach a flag, a job
+    error, or the UI — only the mapped kind and its Khmer message do.
+    """
+    kind = getattr(last_error, "kind", None) or "network"
+    message = _TTS_SAFE_MESSAGES.get(
+        kind,
+        "ការបង្កើតសំឡេងបរាជ័យ៖ edge-tts មិនអាចភ្ជាប់បាន។ សូមពិនិត្យអ៊ីនធឺណិត ឬព្យាយាមម្តងទៀត។",
+    )
+    return TTSError(
+        message,
+        kind=kind if kind in _TTS_SAFE_MESSAGES else "network",
+        retry_after=getattr(last_error, "retry_after", None),
+    )
+
+
 async def synthesize_split(
     project_id: str,
     segment: dict,
@@ -210,10 +305,7 @@ async def synthesize_split(
     slot = max(0.5, float(segment["end"]) - float(segment["start"]))
 
     async def _guarded_attempts(rate: str) -> tuple[bool, TTSError | None]:
-        if sem is None:
-            return await _edge_attempts(text, voice, mp3, rate, params["pitch"], idx)
-        async with sem:
-            return await _edge_attempts(text, voice, mp3, rate, params["pitch"], idx)
+        return await _edge_attempts(text, voice, mp3, rate, params["pitch"], idx, sem=sem)
 
     if provider == "edge" and tts_edge.available():
         mp3 = out_dir / f"seg_{idx}.mp3"
@@ -246,9 +338,7 @@ async def synthesize_split(
             return await _normalize_result(project_id, mp3, wav, duration)
 
     if not config.DEMO_ENABLED:
-        raise RuntimeError(
-            "ការបង្កើតសំឡេងបរាជ័យ៖ edge-tts មិនអាចភ្ជាប់បាន។ សូមពិនិត្យអ៊ីនធឺណិត ឬព្យាយាមម្តងទៀត។"
-        )
+        raise _safe_tts_error(last_error)
     wav = out_dir / f"seg_{idx}.wav"
     make_demo_tone(
         wav, duration=slot, voice=voice
@@ -318,14 +408,14 @@ def _fits_window(
     return float(duration) <= window * MAX_STRETCH
 
 
-async def run(project: dict, report: Reporter) -> None:
+async def run(project: dict, report: Reporter) -> dict[str, Any]:
     pid = project["id"]
     settings = get_settings()
     segments = [s for s in get_segments(pid) if not s.get("non_dialogue")]
     speakers = {s["id"]: s for s in get_speakers(pid)}
     if not segments:
         await report(100)
-        return
+        return {"done": 0, "failed": 0, "errors_by_kind": {}, "first_error": None}
 
     unassigned = [
         segment for segment in segments if segment.get("speaker_id") not in speakers
@@ -367,7 +457,7 @@ async def run(project: dict, report: Reporter) -> None:
         )
 
     state = {"done": 0, "processed": 0}
-    errors: list[tuple[int, str]] = []
+    errors: list[tuple[int, str, str]] = []
     overlong: list[dict] = []
     windows = segment_windows(segments)
     lock = asyncio.Lock()
@@ -379,6 +469,12 @@ async def run(project: dict, report: Reporter) -> None:
     quota_hit = asyncio.Event()
     quota_retry_after: list[float | None] = [None]
     cancelled = _cancelled_projects()
+    # Adaptive concurrency for this run: workers acquire the gate BEFORE
+    # the per-segment deadline starts (see _AdaptiveGate). Timeouts
+    # counted here halve the gate's ceiling every
+    # TTS_TIMEOUTS_BEFORE_SLOWDOWN hits.
+    gate = _AdaptiveGate(config.TTS_CONCURRENCY)
+    timeouts = 0
 
     # Batched checkpoint writes: successful segments accumulate here and are
     # flushed to SQLite in one transaction per TTS_DB_BATCH_SIZE completions
@@ -472,7 +568,7 @@ async def run(project: dict, report: Reporter) -> None:
             substage="voice synthesis",
         )
 
-    async def record_error(seg: dict, error: str) -> None:
+    async def record_error(seg: dict, error: str, kind: str = "other") -> None:
         # Never discard audio that already exists on disk: keep the previous
         # clip (and its duration) and only flag the failure for re-synthesis.
         # tts_path is cleared only when there is no usable file to keep.
@@ -482,7 +578,7 @@ async def run(project: dict, report: Reporter) -> None:
             update_segment(seg["id"], tts_status="ready")
             add_flag(seg["id"], pid, "tts_failed", error)
             async with lock:
-                errors.append((seg["idx"], error))
+                errors.append((seg["idx"], error, kind))
                 state["processed"] += 1
             await _report_progress()
             return
@@ -494,22 +590,27 @@ async def run(project: dict, report: Reporter) -> None:
         seg["tts_status"] = "error"
         add_flag(seg["id"], pid, "tts_failed", error)
         async with lock:
-            errors.append((seg["idx"], error))
+            errors.append((seg["idx"], error, kind))
             state["processed"] += 1
         await _report_progress()
 
     async def worker(seg: dict) -> None:
         # Cancellation is checked before starting each worker, and quota
         # exhaustion short-circuits the remaining segments. Edge concurrency
-        # is bounded inside synthesize_one (module-level semaphore held only
-        # around network calls, never through ffprobe / FFmpeg normalisation),
-        # so workers themselves run unbounded and a normalising segment never
-        # blocks the next segment's synthesis.
+        # is bounded by the per-run adaptive gate (held only around network
+        # synthesis inside synthesize_one, never through ffprobe / FFmpeg
+        # normalisation), so a normalising segment never blocks the next
+        # segment's synthesis — and the gate is acquired BEFORE the
+        # per-segment deadline starts, so queue time never counts against
+        # a segment's timeout budget.
+        nonlocal timeouts
         if pid in cancelled:
             raise asyncio.CancelledError
         if quota_hit.is_set():
             await record_error(
-                seg, "Skipped: Edge TTS rate limit was already hit for this run."
+                seg,
+                "Skipped: Edge TTS rate limit was already hit for this run.",
+                kind="rate_limited",
             )
             return
         speaker = speakers.get(seg.get("speaker_id") or "", {})
@@ -519,30 +620,60 @@ async def run(project: dict, report: Reporter) -> None:
         # stays in the DB (and on disk) until a new clip succeeds, so a
         # failed attempt can never wipe a good clip.
         update_segment(seg["id"], tts_status="synthesizing")
+        await gate.acquire()
         try:
-            path, duration = await asyncio.wait_for(
-                synthesize_one(pid, seg, voice, preset, settings),
-                timeout=TTS_SEGMENT_TIMEOUT,
-            )
-        except TTSRateLimitError as exc:
-            quota_hit.set()
-            quota_retry_after[0] = exc.retry_after
-            await record_error(seg, str(exc))
-            return
-        except asyncio.TimeoutError:
-            await record_error(
-                seg,
-                f"Voice synthesis timed out after {TTS_SEGMENT_TIMEOUT:.0f}s.",
-            )
-            return
-        except Exception as exc:
-            await record_error(seg, str(exc))
-            return
+            path, duration = None, None
+            for attempt in range(2):  # one retry on timeout, then fail
+                try:
+                    path, duration = await asyncio.wait_for(
+                        synthesize_one(pid, seg, voice, preset, settings),
+                        timeout=TTS_SEGMENT_TIMEOUT,
+                    )
+                    break
+                except TTSRateLimitError as exc:
+                    quota_hit.set()
+                    quota_retry_after[0] = exc.retry_after
+                    await record_error(seg, str(exc), kind="rate_limited")
+                    return
+                except asyncio.TimeoutError:
+                    async with lock:
+                        timeouts += 1
+                        hit = timeouts
+                    if hit % config.TTS_TIMEOUTS_BEFORE_SLOWDOWN == 0:
+                        new_limit = await gate.reduce()
+                        LOGGER.warning(
+                            "Edge TTS timed out %d time(s) in this run; "
+                            "halving Edge concurrency to %d",
+                            hit,
+                            new_limit,
+                        )
+                    if attempt == 0:
+                        # Transient timeout on a slow connection: one retry
+                        # after a short pause before giving up on the line.
+                        await asyncio.sleep(TTS_TIMEOUT_RETRY_DELAY)
+                        continue
+                    await record_error(
+                        seg,
+                        f"Voice synthesis timed out after {TTS_SEGMENT_TIMEOUT:.0f}s.",
+                        kind="timeout",
+                    )
+                    return
+                except Exception as exc:
+                    await record_error(
+                        seg,
+                        str(exc),
+                        kind=getattr(exc, "kind", "other") or "other",
+                    )
+                    return
+        finally:
+            await gate.release()
         if not path:
-            await record_error(seg, "No audio was generated.")
+            await record_error(seg, "No audio was generated.", kind="other")
             return
         if not duration or duration <= 0:
-            await record_error(seg, "Generated audio has no measurable duration.")
+            await record_error(
+                seg, "Generated audio has no measurable duration.", kind="other"
+            )
             return
         # Success checkpoint goes through the write batch (flushed every
         # TTS_DB_BATCH_SIZE completions and at stage end).
@@ -585,7 +716,7 @@ async def run(project: dict, report: Reporter) -> None:
             "Voice synthesis failed for %d/%d segment(s); flagged as tts_failed: %s",
             len(errors),
             total,
-            "; ".join(f"segment {idx + 1}: {error}" for idx, error in errors[:5]),
+            "; ".join(f"segment {idx + 1}: {error}" for idx, error, _kind in errors[:5]),
         )
 
     for segment in {item["id"]: item for item in overlong}.values():
@@ -600,4 +731,22 @@ async def run(project: dict, report: Reporter) -> None:
         add_flag(segment["id"], pid, "too_long", reason)
         if segment.get("tts_status") == "ready":
             state["done"] += 1
+    # Summarise the run for the caller (export auto-fix needs to know WHY
+    # the voice is still missing, not just that the stage "completed"):
+    # jobs.py ignores the return value, so this is backwards-compatible.
+    errors_by_kind: dict[str, int] = {}
+    for _idx, _error, kind in errors:
+        errors_by_kind[kind] = errors_by_kind.get(kind, 0) + 1
+    summary = {
+        "done": state["done"],
+        "failed": len(errors),
+        "errors_by_kind": errors_by_kind,
+        "first_error": errors[0][1] if errors else None,
+        # Effective Edge concurrency at the end of the run: the adaptive
+        # gate may have halved it after repeated timeouts (8 -> 4 -> 2
+        # -> 1). The auto-fix panel reports this so the user can see the
+        # run slowed itself down instead of hammering a slow connection.
+        "final_concurrency": gate.current_limit,
+    }
     await report(100)
+    return summary

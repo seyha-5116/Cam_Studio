@@ -86,6 +86,7 @@ const DEFAULTS: Settings = {
   stt_model: "small",
   stt_device: "auto",
   stt_compute: "auto",
+  demucs_device: "auto",
   require_coverage: true,
   llm_rpm: 12,
   llm_burst: 3,
@@ -315,14 +316,14 @@ export default function SettingsPage() {
               <input value={form.temp_dir || ""} onChange={(event) => update("temp_dir", event.target.value)} placeholder="C:\\Users\\You\\AppData\\Local\\Temp\\khmerdub" className="input min-w-0 flex-1" />
               <button onClick={() => setBrowseOpen(true)} className="btn btn-ghost shrink-0 font-khmer" type="button"><FolderOpen size={15} /><span>ជ្រើសថាស</span></button>
             </div>
-            <p className="mt-1 font-khmer text-[11px] text-white/30">ជ្រើសថាស រកមើលថត ឬបង្កើតថត KhmerDubTemp ដោយចុចម្ដង។</p>
+            <p className="mt-1 font-khmer text-[11px] text-white/30">ជ្រើសថាស រកមើលថត ឬបង្កើតថត CamDubTemp ដោយចុចម្ដង។</p>
             {storage && <p className="mt-2 break-all font-khmer text-[11px] text-white/35">ទំនេរ {(storage.free_bytes / 1024 ** 3).toFixed(1)} GB · កំពុងប្រើ {(storage.used_bytes / 1024 ** 3).toFixed(2)} GB</p>}
             {storage && !storage.writable && <p role="alert" className="mt-2 rounded-lg border border-rose-400/20 bg-rose-400/[0.05] px-3 py-2 font-khmer text-[12px] leading-relaxed text-rose-200/85">ថតបណ្ដោះអាសន្ននេះមិនមានទៀត ឬគ្មានសិទ្ធិសរសេរ។ សូមជ្រើសថតផ្សេង។ អ្នកនៅតែអាចរក្សាទុកការកំណត់ផ្សេងៗបាន។</p>}
             <label className="mt-4 flex cursor-pointer items-start gap-2 font-khmer text-[12px] text-white/55">
               <input type="checkbox" checked={Boolean(form.delete_after_download)} onChange={(event) => update("delete_after_download", event.target.checked)} className="mt-0.5 h-4 w-4 accent-emerald-400" />
               លុបឯកសារបណ្ដោះអាសន្ន បន្ទាប់ពីរក្សាទុកឯកសារចុងក្រោយបានជោគជ័យ
             </label>
-            <div className="mt-3 grid grid-cols-2 gap-3">
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
               <label className="font-khmer text-[11px] text-white/45">សម្អាតឯកសារចាស់ក្រោយ (ម៉ោង)<input type="number" min={1} max={720} value={form.retention_hours ?? 24} onChange={(event) => update("retention_hours", Number(event.target.value))} className="input mt-1 h-9 py-0" /></label>
               <label className="font-khmer text-[11px] text-white/45">ទំហំ upload អតិបរមា (MB), 0 = គ្មានកំណត់<input type="number" min={0} value={form.max_source_mb ?? 4096} onChange={(event) => update("max_source_mb", Number(event.target.value))} className="input mt-1 h-9 py-0" /></label>
             </div>
@@ -544,7 +545,7 @@ export default function SettingsPage() {
                   <Zap size={12} className="text-cyan-300" />
                   ការកំណត់បច្ចេកទេស (សម្រាប់ API ឥតគិតថ្លៃ)
                 </div>
-                <div className="mt-2.5 grid grid-cols-3 gap-2">
+                <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
                   <div>
                     <label className="mb-1 block text-[10.5px] text-white/35">Requests/min</label>
                     <input
@@ -948,7 +949,7 @@ export default function SettingsPage() {
             <div className="mt-4 flex items-center justify-between rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2.5">
               <div className="flex items-center gap-2">
                 <BadgeCheck size={13} className="text-emerald-400" />
-                <span className="font-khmer text-[12.5px] text-white/55">KhmerDub v1.0</span>
+                <span className="font-khmer text-[12.5px] text-white/55">CamDub Studio v1.0</span>
               </div>
               <Link href="/" className="text-[12px] text-emerald-300/75 hover:text-emerald-200">
                 ត្រឡប់ទៅផ្ទះ

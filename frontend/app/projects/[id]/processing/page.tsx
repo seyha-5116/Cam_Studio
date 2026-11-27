@@ -613,6 +613,11 @@ export default function ProcessingPage() {
                         <span className="text-[12px] text-white/45">
                           {stage.label_en}
                         </span>
+                        {stage.device ? (
+                          <span className="rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200/80">
+                            {stage.device}
+                          </span>
+                        ) : null}
                         {running && (
                           <span className="ml-auto text-[12px] font-semibold text-cyan-300">
                             {Math.round(stage.pct)}%

@@ -504,8 +504,8 @@ export default function EditorPage() {
   const justSaved = lastSavedAt && now - lastSavedAt < 5000;
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden page-enter">
-      <header className="flex h-12 shrink-0 items-center gap-3 overflow-hidden border-b border-white/[0.06] bg-black/30 px-3">
+    <div className="flex min-h-screen flex-col page-enter lg:h-screen lg:overflow-hidden">
+      <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-white/[0.06] bg-black/30 px-3 py-1 lg:h-12 lg:flex-nowrap lg:py-0 lg:overflow-hidden">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Link
             href="/projects"
@@ -565,7 +565,7 @@ export default function EditorPage() {
           >
             <SkipForward size={15} />
           </button>
-          <span className="ml-1 text-xs tabular-nums text-white/60">
+          <span className="ml-1 shrink-0 whitespace-nowrap text-xs tabular-nums text-white/60">
             {formatTime(videoTime)} / {formatTime(duration)}
           </span>
         </div>
@@ -597,7 +597,7 @@ export default function EditorPage() {
           >
             <ZoomOut size={14} />
           </button>
-          <span className="w-10 shrink-0 text-center text-xs tabular-nums text-white/60">{Number(zoom.toFixed(2))}×</span>
+          <span className="hidden w-10 shrink-0 text-center text-xs tabular-nums text-white/60 md:block">{Number(zoom.toFixed(2))}×</span>
           <button
             onClick={() => setZoom((value) => Math.min(4, +(value + 0.25).toFixed(2)))}
             disabled={zoom >= 4}
@@ -609,7 +609,7 @@ export default function EditorPage() {
           </button>
           <button onClick={() => setRefineAllOpen(true)} className="btn btn-soft btn-sm ml-1 shrink-0">
             <Wand2 size={13} />
-            <span className="font-khmer hidden lg:inline">Refine ទាំងអស់</span>
+            <span className="font-khmer hidden xl:inline">Refine ទាំងអស់</span>
           </button>
           <button
             onClick={openExport}
@@ -626,15 +626,15 @@ export default function EditorPage() {
         </div>
       </header>
 
-      <div className="grid min-h-0 flex-1 grid-cols-[20rem_minmax(0,1fr)_20rem]">
-        <aside className="editor-panel flex min-h-0 min-w-0 flex-col border-r border-white/[0.06]">
+      <div className="grid min-h-0 grid-cols-1 lg:flex-1 lg:grid-cols-[19rem_minmax(0,1fr)_19rem] xl:grid-cols-[20rem_minmax(0,1fr)_20rem] 2xl:grid-cols-[21rem_minmax(0,1fr)_21rem]">
+        <aside className="editor-panel order-2 flex min-h-0 min-w-0 flex-col border-r border-white/[0.06] lg:order-none">
           <div className="editor-panel-header flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-2 py-2" role="tablist" aria-label="ផ្ទាំងកម្មវិធីនិពន្ធ">
             <button
               type="button"
               role="tab"
               aria-selected={leftTab === "segments"}
               onClick={() => setLeftTab("segments")}
-              className={cn("editor-tab", leftTab === "segments" && "editor-tab-active")}
+              className={cn("editor-tab flex flex-1 items-center justify-center", leftTab === "segments" && "editor-tab-active")}
             >
               <span className="font-khmer">ប្រយោគ</span> / Segments
             </button>
@@ -643,7 +643,7 @@ export default function EditorPage() {
               role="tab"
               aria-selected={leftTab === "captions"}
               onClick={() => setLeftTab("captions")}
-              className={cn("editor-tab", leftTab === "captions" && "editor-tab-active")}
+              className={cn("editor-tab flex flex-1 items-center justify-center", leftTab === "captions" && "editor-tab-active")}
             >
               <span className="font-khmer">អត្ថបទ</span> / Captions
             </button>
@@ -701,7 +701,7 @@ export default function EditorPage() {
                   {issuesOnly ? ` · សញ្ញា ${filteredSegments.length}` : ""}
                 </div>
               </div>
-              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              <div className="max-h-[70vh] min-h-0 flex-1 overflow-y-auto p-2.5 lg:max-h-none">
                 <SegmentList
                   segments={filteredSegments}
                   speakers={speakers}
@@ -718,7 +718,7 @@ export default function EditorPage() {
               </div>
             </>
           ) : (
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
+            <div className="max-h-[70vh] min-h-0 flex-1 overflow-y-auto p-3 lg:max-h-none">
               {/* CaptionBranding already renders CreditOverlayStudio inside its
                   own panel — rendering CreditOverlayStudio a second time here
                   would duplicate the studio (separate undo stacks, same design). */}
@@ -727,7 +727,7 @@ export default function EditorPage() {
           )}
         </aside>
 
-        <main className="flex min-h-0 min-w-0 items-start justify-center overflow-y-auto bg-zinc-950 p-4">
+        <main className="order-1 flex min-h-0 min-w-0 items-start justify-center overflow-y-auto bg-zinc-950 p-4 lg:order-none">
           <div className="w-full max-w-3xl">
             <VideoStage
               videoUrl={project?.video_url}
@@ -749,7 +749,7 @@ export default function EditorPage() {
           </div>
         </main>
 
-        <aside className="editor-panel flex min-h-0 min-w-0 flex-col border-l border-white/[0.06]">
+        <aside className="editor-panel order-3 flex min-h-0 min-w-0 flex-col border-l border-white/[0.06] lg:order-none">
           <div className="editor-panel-header flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2.5">
             <h2 className="text-sm font-semibold text-white/85">Inspector</h2>
             {selected && (
@@ -758,7 +758,7 @@ export default function EditorPage() {
               </span>
             )}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          <div className="max-h-[70vh] min-h-0 flex-1 overflow-y-auto p-3 lg:max-h-none">
             <Inspector
               segment={selected}
               speakers={speakers}
@@ -780,18 +780,18 @@ export default function EditorPage() {
 
       {(coverage < 1 || flags.length > 0) && segments.length > 0 && (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-amber-400/20 bg-amber-400/[0.05] px-4 py-2 text-sm text-amber-100/90">
-          <TriangleAlert size={14} />
-          <span className="font-khmer">
+          <TriangleAlert size={14} className="shrink-0" />
+          <span className="min-w-0 truncate font-khmer">
             គុណភាពបកប្រែ {(coverage * 100).toFixed(1)}% · សញ្ញាត្រូវពិនិត្យ {flags.length}
           </span>
-          <Link href={`/projects/${id}/export`} className="ml-auto font-khmer underline-offset-4 hover:underline">
+          <Link href={`/projects/${id}/export`} className="ml-auto shrink-0 font-khmer underline-offset-4 hover:underline">
             មើលរបាយការណ៍
           </Link>
         </div>
       )}
 
       <section className="flex h-72 shrink-0 flex-col border-t border-white/[0.06] bg-black/20">
-        <p className="shrink-0 px-4 pt-2 text-xs text-white/60">
+        <p className="shrink-0 truncate px-4 pt-2 text-xs text-white/60">
           Space ឈប់/លេង · J/L ±10s · M បិទសំឡេង · ↑/↓ ជ្រើសប្រយោគ · Ctrl+Enter Refine
         </p>
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-2">

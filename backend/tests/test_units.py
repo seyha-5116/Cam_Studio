@@ -14,6 +14,8 @@ import tempfile
 import unittest
 import wave
 import zipfile
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -143,7 +145,7 @@ class LLMErrorTests(unittest.TestCase):
 
 
 class WhisperRuntimeTests(unittest.TestCase):
-    def test_auto_compute_uses_quantized_float16_on_cuda(self) -> None:
+    def test_auto_compute_uses_float16_on_cuda(self) -> None:
         original_models = dict(stt_provider._MODELS)
         stt_provider._MODELS.clear()
         model = object()
@@ -159,11 +161,36 @@ class WhisperRuntimeTests(unittest.TestCase):
 
             self.assertIs(result, model)
             whisper_model.assert_called_once_with(
-                "small", device="auto", compute_type="int8_float16"
+                "small", device="auto", compute_type="float16"
             )
         finally:
             stt_provider._MODELS.clear()
             stt_provider._MODELS.update(original_models)
+
+    def test_transcribe_window_decodes_only_requested_window(self) -> None:
+        audio = np.zeros(16000, dtype=np.float32)
+        rows = [{"start": 0.0, "end": 1.0, "text": "សួស្តី"}]
+        with (
+            patch.object(stt_provider, "_decode_audio", return_value=audio) as decode,
+            patch.object(stt_provider, "_transcribe_samples", return_value=rows) as samples,
+        ):
+            result = stt_provider.transcribe_window(
+                Path("full.wav"), start=120.0, duration=120.0, language="zh"
+            )
+
+        self.assertEqual(result, rows)
+        decode.assert_called_once_with(Path("full.wav"), start=120.0, duration=120.0)
+        self.assertIs(samples.call_args.args[0], audio)
+
+    def test_samples_use_greedy_decoding(self) -> None:
+        audio = np.zeros(16000, dtype=np.float32)
+        with patch.object(stt_provider, "_transcribe", return_value=([], object())) as transcribe:
+            stt_provider._transcribe_samples(audio, language="zh")
+
+        options = transcribe.call_args.kwargs
+        self.assertEqual(options["beam_size"], 1)
+        self.assertEqual(options["temperature"], 0.0)
+        self.assertFalse(options["word_timestamps"])
 
     def test_auto_device_uses_cpu_when_cuda_runtime_is_unavailable(self) -> None:
         original_models = dict(stt_provider._MODELS)
@@ -218,6 +245,20 @@ class TranslationRetryTests(unittest.TestCase):
                 [{"idx": 0}],
             )
         )
+
+    def test_thai_and_lao_output_is_cleaned_before_validation(self) -> None:
+        for draft in ("สวัสดี", "ສະບາຍດີ"):
+            cleaned = translate_pipeline.clean_foreign_script(draft)
+            self.assertTrue(translate_pipeline.KHMER_RE.search(cleaned))
+            self.assertIsNone(translate_pipeline.FOREIGN_SCRIPT_RE.search(cleaned))
+
+    def test_cleaned_translation_map_recovers_thai_script(self) -> None:
+        result = translate_pipeline._cleaned_partial_map(
+            {"segments": {"0": "สวัสดี"}},
+            [{"idx": 0}],
+        )
+        self.assertIsNotNone(result)
+        self.assertNotRegex(result[0], r"[\u0e00-\u0eff]")
 
     def test_partial_translation_keeps_valid_lines_for_targeted_retry(self) -> None:
         result = translate_pipeline._partial_map(
@@ -839,6 +880,9 @@ class SeparationTests(unittest.TestCase):
                 def cpu(self):
                     return self
 
+                def to(self, _device):
+                    return self
+
                 def eval(self):
                     return self
 
@@ -886,7 +930,27 @@ class TTSFailureTests(unittest.TestCase):
         )
 
     def test_overlong_speech_retries_at_maximum_rate(self) -> None:
-        self.assertEqual(tts_pipeline._faster_rate("+8%"), "+50%")
+        self.assertEqual(tts_pipeline._faster_rate("+8%"), "+38%")
+
+    def test_reusable_audio_rejects_changed_text_or_voice_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            clip = root / "tts" / "seg_0.wav"
+            clip.parent.mkdir()
+            clip.write_bytes(b"wav" + b"0" * 600)
+            segment = {
+                "tts_status": "ready",
+                "tts_path": "tts/seg_0.wav",
+                "tts_hash": "old-hash",
+            }
+            self.assertTrue(tts_pipeline._has_reusable_audio(root, segment, "old-hash"))
+            self.assertFalse(tts_pipeline._has_reusable_audio(root, segment, "new-hash"))
+
+    def test_retry_after_http_date_is_honoured(self) -> None:
+        error = RuntimeError("429")
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=45)
+        error.headers = {"Retry-After": format_datetime(retry_at)}
+        self.assertAlmostEqual(tts_edge._retry_after_from(error), 45, delta=3)
 
     def test_tts_stage_keeps_full_text_and_flags_overlong_audio(self) -> None:
         project_id = "prj_1234567890"
@@ -1053,7 +1117,7 @@ class TTSFailureTests(unittest.TestCase):
 
         self.assertEqual(result, ("tts/seg_0.mp3", 1.0))
         self.assertEqual(synthesize.await_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [1.0, 2.0])
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [5.0, 10.0])
 
     def test_voice_synthesis_uses_bounded_parallel_workers(self) -> None:
         # Edge concurrency is bounded inside synthesize_one (module-level
@@ -1074,7 +1138,7 @@ class TTSFailureTests(unittest.TestCase):
         active = 0
         maximum_active = 0
 
-        async def synthesize(*_args):
+        async def synthesize(*_args, **_kwargs):
             nonlocal active, maximum_active
             active += 1
             maximum_active = max(maximum_active, active)
@@ -1234,7 +1298,7 @@ class TTSFailureTests(unittest.TestCase):
         synthesize.assert_awaited_once()
         self.assertEqual(synthesize.await_args.args[1]["idx"], 1)
 
-    def test_partial_synthesis_failure_fails_the_stage(self) -> None:
+    def test_partial_synthesis_failure_flags_segment_and_finishes_stage(self) -> None:
         segments = [
             {
                 "id": 1,
@@ -1269,10 +1333,10 @@ class TTSFailureTests(unittest.TestCase):
                 side_effect=[("tts/seg_0.mp3", 1.0), RuntimeError("provider offline")],
             ),
         ):
-            with self.assertRaisesRegex(
-                RuntimeError, "Voice synthesis failed for 1/2 segments"
-            ):
-                asyncio.run(tts_pipeline.run({"id": "prj_1234567890"}, AsyncMock()))
+            report = AsyncMock()
+            asyncio.run(tts_pipeline.run({"id": "prj_1234567890"}, report))
+
+        self.assertTrue(any(call.args[0] == 100 for call in report.await_args_list))
 
 
 class MediaDurationTests(unittest.TestCase):
@@ -1286,36 +1350,52 @@ class MediaDurationTests(unittest.TestCase):
         self.assertEqual(_duration_from_ffmpeg_output("frame=10 time=00:00:02.50"), 2.5)
         self.assertIsNone(_duration_from_ffmpeg_output("no duration here"))
 
-    def test_audio_detection_falls_back_to_ffmpeg_without_ffprobe(self) -> None:
+    def test_audio_detection_uses_cached_probe(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "source.mp4"
             path.write_bytes(b"media")
-            with (
-                patch.object(media, "ffprobe", return_value=None),
-                patch.object(media, "ffmpeg", return_value="ffmpeg"),
-                patch.object(
-                    media,
-                    "_run",
-                    return_value=SimpleNamespace(stderr="Stream #0:1: Audio: aac"),
-                ),
-            ):
+            with patch.object(media, "probe", return_value={"has_audio": True}):
                 self.assertTrue(media.has_audio(path))
 
-            with (
-                patch.object(media, "ffprobe", return_value=None),
-                patch.object(media, "ffmpeg", return_value="ffmpeg"),
-                patch.object(
-                    media,
-                    "_run",
-                    return_value=SimpleNamespace(stderr="Stream #0:0: Video: h264"),
-                ),
-            ):
+            with patch.object(media, "probe", return_value={"has_audio": False}):
                 self.assertFalse(media.has_audio(path))
 
     def test_url_metadata_duration_is_used_when_probe_fails(self) -> None:
         self.assertEqual(_duration_with_fallback(None, {"duration": 7314}), 7314.0)
         self.assertEqual(_duration_with_fallback(8.5, {"duration": 7314}), 8.5)
         self.assertIsNone(_duration_with_fallback(None, {"duration": 0}))
+
+
+class YouTubeClientFallbackTests(unittest.TestCase):
+    def test_preview_tries_every_player_client_on_bot_check(self) -> None:
+        seen: list[str] = []
+
+        class FakeYoutubeDL:
+            def __init__(self, params):
+                client = params.get("extractor_args", {}).get("youtube", {}).get("player_client", [])
+                seen.append(client[0] if client else "default")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                raise RuntimeError("Sign in to confirm you're not a bot")
+
+        fake_module = SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            version=SimpleNamespace(__version__="test"),
+        )
+        with (
+            patch.dict(sys.modules, {"yt_dlp": fake_module}),
+            patch.object(media, "ffmpeg", return_value=None),
+        ):
+            with self.assertRaisesRegex(ValueError, "login.*MP4"):
+                media.preview_url("https://youtu.be/agBKnMv1CWs")
+
+        self.assertEqual(seen, list(media.YOUTUBE_PLAYER_CLIENTS))
 
 
 class VerificationProgressTests(unittest.TestCase):
@@ -1340,7 +1420,7 @@ class VerificationProgressTests(unittest.TestCase):
         ]
         progress: list[float] = []
 
-        async def report(pct: float) -> None:
+        async def report(pct: float, **_kwargs) -> None:
             progress.append(pct)
 
         with (
@@ -1784,7 +1864,7 @@ class ApiRegressionTests(unittest.TestCase):
         out = main.exports_dir(project["id"])
         archive = out / "range.zip"
         archive.write_bytes(b"0123456789")
-        db.update_project(project["id"], export_path=archive.name)
+        db.update_project(project["id"], export_path=archive.name, status="exported")
         request = Request({
             "type": "http",
             "asgi": {"version": "3.0"},
@@ -2221,6 +2301,68 @@ class ApiRegressionTests(unittest.TestCase):
         result = main.detect_language(project["id"])
         self.assertEqual(result["ok"], False)
         self.assertEqual(result["result"]["lang"], "zh")
+        db.delete_project(project["id"])
+
+    def test_export_coverage_gate_honours_setting_and_override(self) -> None:
+        project = db.create_project(title="Coverage gate", source_type="upload")
+        db.insert_segments(
+            project["id"],
+            [{
+                "idx": 0,
+                "start": 0,
+                "end": 2,
+                "text_zh": "你好",
+                "text_km_final": "សួស្តី",
+            }],
+        )
+        segment_id = db.get_segments(project["id"])[0]["id"]
+        db.add_flag(segment_id, project["id"], "meaning", "ត្រូវពិនិត្យ")
+        with self.assertRaises(main.HTTPException) as blocked:
+            main.export_project(project["id"], main.ExportBody(format="bundle"))
+        self.assertEqual(blocked.exception.status_code, 409)
+        self.assertIn("100%", blocked.exception.detail)
+
+        with self.assertRaises(main.HTTPException) as overridden:
+            main.export_project(
+                project["id"], main.ExportBody(format="bundle", override_coverage=True)
+            )
+        self.assertEqual(overridden.exception.status_code, 409)
+        self.assertIn("សំឡេងខ្មែរ", overridden.exception.detail)
+
+        with patch.object(
+            main.db,
+            "get_settings",
+            return_value={"require_coverage": False, "temp_dir": str(Path(self._db_dir.name) / "temp")},
+        ):
+            with self.assertRaises(main.HTTPException) as disabled:
+                main.export_project(project["id"], main.ExportBody(format="bundle"))
+        self.assertIn("សំឡេងខ្មែរ", disabled.exception.detail)
+        db.delete_project(project["id"])
+
+    def test_verify_stage_respects_disabled_require_coverage_setting(self) -> None:
+        project = db.create_project(title="Verify setting", source_type="upload")
+        db.insert_segments(
+            project["id"],
+            [{
+                "idx": 0,
+                "start": 0,
+                "end": 2,
+                "text_zh": "你好",
+                "text_km_final": "",
+            }],
+        )
+
+        async def _noop(_pct: float, **_kwargs: object) -> None:
+            return None
+
+        with (
+            patch.object(verify_pipeline, "_llm_check", new_callable=AsyncMock),
+            patch.object(
+                verify_pipeline, "get_settings", return_value={"require_coverage": False}
+            ),
+        ):
+            asyncio.run(verify_pipeline.run(project, _noop))
+        self.assertEqual(db.get_project(project["id"])["coverage"], 0.0)
         db.delete_project(project["id"])
 
 

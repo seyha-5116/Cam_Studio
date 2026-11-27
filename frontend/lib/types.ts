@@ -20,6 +20,7 @@ export interface StageState {
   items_per_second?: number | null;
   eta_seconds?: number | null;
   substage?: string;
+  device?: string | null;
 }
 
 export interface Project {
@@ -244,6 +245,7 @@ export interface Health {
   llm_blocker?: HealthCheck | null;
   can_start?: boolean;
   stage_requirements?: Record<string, string[]>;
+  devices?: { stt: string; separate: string };
   disk_free_gb?: number;
 }
 
@@ -260,6 +262,7 @@ export interface Settings {
   stt_model: string;
   stt_device: string;
   stt_compute: string;
+  demucs_device: string;
   require_coverage: boolean;
   llm_rpm?: number;
   llm_burst?: number;

@@ -1,4 +1,4 @@
-"""KhmerDub API - FastAPI application."""
+"""CamDub Studio API - FastAPI application."""
 from __future__ import annotations
 
 import asyncio
@@ -37,10 +37,12 @@ from pipeline.verify import (
     TRANSLATION_FLAG_KINDS,
     coverage_of,
     refresh_basic_flags,
+    review_flagged_segments,
     translation_issue_count,
     valid_khmer,
 )
 from providers import media, stt as stt_provider
+from providers.llm_errors import LLMError
 from pipeline.demo_data import (
     LANGUAGES,
     PRESETS,
@@ -54,9 +56,11 @@ from pipeline.tts import (
     PRESET_PARAMS,
     _slot_duration,
     _voice_for_speaker,
+    run as run_tts_stage,
     synthesize_one,
 )
 from providers import tts_edge
+from providers.tts_edge import TTSRateLimitError
 from providers import llm as llm_provider
 from utils.audio import make_demo_tone, write_srt, write_vtt
 from utils.estimate import estimate as build_estimate
@@ -120,7 +124,7 @@ async def lifespan(_app: FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-app = FastAPI(title="KhmerDub API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="CamDub Studio API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -720,7 +724,7 @@ def browse_storage(path: str | None = None) -> dict[str, Any]:
 
 class CreateStorageFolderBody(BaseModel):
     parent: str
-    name: str = "KhmerDubTemp"
+    name: str = "CamDubTemp"
 
 
 def _ensure_storage_directory(path: Path, *, drive_root: str | None = None) -> tuple[Path, bool]:
@@ -1006,7 +1010,20 @@ async def create_project(
 
 @app.get("/api/projects/{project_id}")
 def get_project(project_id: str) -> dict[str, Any]:
-    return project_payload(project_id)
+    # The export page polls this endpoint every 5s while a long export/TTS
+    # run is writing to SQLite, so a transient DB read failure here used to
+    # surface as a bare 500 with no reason. Guard it like the coverage
+    # endpoint: log the traceback, answer 503 with a Khmer message.
+    try:
+        return project_payload(project_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.exception("Project load failed for project %s", project_id)
+        raise HTTPException(
+            status_code=503,
+            detail="មិនអាចផ្ទុកគម្រោងបានទេ។ សូមព្យាយាមម្ដងទៀត។",
+        ) from exc
 
 
 @app.get("/api/projects/{project_id}/timings")
@@ -1346,6 +1363,12 @@ def patch_segment(segment_id: int, body: SegmentPatch) -> dict[str, Any]:
         fields["text_km_final"] = body.text_km_final
         fields["refined"] = 0
         db.clear_segment_flags(segment_id)
+        # The text changed, so any earlier AI "pass" no longer applies:
+        # drop its exemption so the next refresh checks the new text.
+        db.clear_flag_exemptions(segment_id=segment_id)
+        # The text changed, so an earlier "needs a human" verdict no longer
+        # applies either: the AI may fix the new text.
+        db.clear_repair_review(segment_id=segment_id)
         invalidate_tts = body.text_km_final != segment.get("text_km_final")
         invalidate_export = invalidate_tts
     if body.text_zh is not None:
@@ -1459,6 +1482,8 @@ async def refine_segment(segment_id: int, body: RefineBody) -> dict[str, Any]:
     if changed:
         fields.update(tts_path=None, tts_duration=None, tts_status="pending")
         db.clear_segment_flags(segment_id)
+        # New text: an earlier "needs a human" verdict no longer applies.
+        db.clear_repair_review(segment_id=segment_id)
     db.update_segment(segment_id, **fields)
     if changed:
         db.update_project(segment["project_id"], status="ready", export_path=None)
@@ -1490,6 +1515,8 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
             changed_any = True
             fields.update(tts_path=None, tts_duration=None, tts_status="pending")
             db.clear_segment_flags(segment["id"])
+            # New text: an earlier "needs a human" verdict no longer applies.
+            db.clear_repair_review(segment_id=segment["id"])
         db.update_segment(segment["id"], **fields)
         segment["text_km_final"] = refined
         updated.append(segment["id"])
@@ -1506,13 +1533,20 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
 def project_coverage(project_id: str) -> dict[str, Any]:
     if not db.get_project(project_id):
         raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
-    segments = db.get_segments(project_id)
-    refresh_basic_flags(project_id, segments)
-    spoken = [s for s in segments if not s.get("non_dialogue")]
-    coverage = coverage_of(segments)
-    missing = sum(1 for s in spoken if not valid_khmer(s.get("text_km_final")))
-    flags = db.get_flags(project_id)
-    translation_issues = translation_issue_count(flags, spoken)
+    try:
+        segments = db.get_segments(project_id)
+        refresh_basic_flags(project_id, segments)
+        spoken = [s for s in segments if not s.get("non_dialogue")]
+        coverage = coverage_of(segments)
+        missing = sum(1 for s in spoken if not valid_khmer(s.get("text_km_final")))
+        flags = db.get_flags(project_id)
+        translation_issues = translation_issue_count(flags, spoken)
+    except Exception as exc:
+        LOGGER.exception("Coverage check failed for project %s", project_id)
+        raise HTTPException(
+            status_code=503,
+            detail="មិនអាចផ្ទៀងផ្ទាត់ការត្រៀមនាំចេញបានទេ។ សូមព្យាយាមម្ដងទៀត។",
+        ) from exc
     return {
         "coverage": coverage,
         "missing": missing,
@@ -1526,6 +1560,25 @@ def project_coverage(project_id: str) -> dict[str, Any]:
 @app.post("/api/projects/{project_id}/repair-translation-issues")
 async def repair_translation_issues(project_id: str) -> dict[str, Any]:
     """Review flagged dialogue, fix clear translation errors, then resume media work."""
+    return await _repair_flagged_segments(project_id, start_reprocess=True)
+
+
+async def _repair_flagged_segments(
+    project_id: str, *, start_reprocess: bool = True
+) -> dict[str, Any]:
+    """Review flagged dialogue and fix clear translation errors.
+
+    Shared by the repair endpoint and export auto-fix. When
+    ``start_reprocess`` is False (export auto-fix), the caller regenerates
+    the voice itself instead of starting the pipeline, because the export
+    runs on a worker thread with no event loop to own the pipeline task.
+
+    The review itself lives in pipeline.verify.review_flagged_segments, so
+    the Repair button, export auto-fix and the pipeline auto-repair loop
+    all ask the AI the same way and all remember its answers: a line the
+    AI already declared "needs a human" is never re-asked until a human
+    edits its text.
+    """
     project = db.get_project(project_id)
     if not project:
         raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
@@ -1539,167 +1592,54 @@ async def repair_translation_issues(project_id: str) -> dict[str, Any]:
             detail="សូមភ្ជាប់ AI provider និង API key មុនពេលជួសជុលប្រយោគ",
         )
 
-    segments = [s for s in db.get_segments(project_id) if not s.get("non_dialogue")]
-    # Refresh first: target selection must use current flags, not stale ones.
-    refresh_basic_flags(project_id, segments)
-    flags = db.get_flags(project_id)
-    flagged_ids = {
-        flag.get("segment_id")
-        for flag in flags
-        if flag.get("kind") in TRANSLATION_FLAG_KINDS
-    }
-    by_id = {segment["id"]: position for position, segment in enumerate(segments)}
-    targets = [segments[by_id[segment_id]] for segment_id in flagged_ids if segment_id in by_id]
-    locked = [segment for segment in targets if segment.get("locked")]
-    targets = [segment for segment in targets if not segment.get("locked")]
-    if not targets:
-        refresh_basic_flags(project_id, segments)
-        current_flags = db.get_flags(project_id)
-        return {
-            "ok": True,
-            "reviewed": 0,
-            "changed": 0,
-            "locked": len(locked),
-            "remaining": translation_issue_count(current_flags, segments),
-            "reprocess_started": False,
-            "coverage": coverage_of(segments),
-        }
+    try:
+        result = await review_flagged_segments(project_id, settings)
+    except (LLMError, ValueError) as exc:
+        # The AI call itself failed: nothing was changed. Fail fast instead
+        # of repeating slow network retries on a disconnected provider.
+        logging.warning(
+            "Translation repair review failed for project %s (%s)",
+            project_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "ការតភ្ជាប់ AI បរាជ័យ។ មិនមានប្រយោគណាមួយត្រូវបានកែប្រែទេ។ "
+                "សូមពិនិត្យ Settings → Test connection រួចព្យាយាមជួសជុលម្ដងទៀត។"
+            ),
+        ) from None
 
-    system = (
-        "You are a careful Chinese-to-Khmer subtitle translation reviewer. For each line, "
-        "compare the Chinese source with the Khmer and the nearby dialogue. Verifier notes "
-        "can be false positives: if the Khmer preserves the source meaning, choose pass and "
-        "return the original Khmer unchanged. Choose fix only for a concrete material error "
-        "such as reversed meaning, omitted negation, wrong person/number, or missing key fact. "
-        "Do not flag style, brevity, natural adaptation, or uncertain context. For fix, produce "
-        "concise natural spoken Khmer, preserve names/numbers, and add no facts. If uncertain, "
-        "choose review. Return strict JSON only: {\"segments\": {\"idx\": "
-        "{\"action\":\"pass|fix|review\",\"text\":\"Khmer line\"}}}."
-    )
-    decisions: dict[int, dict[str, Any]] = {}
-    batch_size = 8
-    ordered_targets = sorted(targets, key=lambda item: int(item.get("idx") or 0))
-    for offset in range(0, len(ordered_targets), batch_size):
-        batch = ordered_targets[offset : offset + batch_size]
-        lines = []
-        for segment in batch:
-            position = by_id[segment["id"]]
-            before = segments[max(0, position - 1)] if position else None
-            after = segments[position + 1] if position + 1 < len(segments) else None
-            reasons = [
-                str(flag.get("reason") or flag.get("kind"))
-                for flag in flags
-                if flag.get("segment_id") == segment["id"]
-                and flag.get("kind") in TRANSLATION_FLAG_KINDS
-            ]
-            record = {
-                "idx": segment.get("idx"),
-                "source_zh": segment.get("text_zh") or "",
-                "current_khmer": segment.get("text_km_final") or "",
-                "flag_notes": reasons,
-                "previous": (before or {}).get("text_km_final") or "",
-                "following": (after or {}).get("text_km_final") or "",
-            }
-            lines.append(json.dumps(record, ensure_ascii=False))
-        try:
-            reply = await llm_provider.complete(
-                "Review these flagged subtitle lines. Return one decision per idx:\n" + "\n".join(lines),
-                system,
-                {**settings, "llm_retries": 1},
-                retries=1,
-            )
-            parsed = llm_provider.repair_json(reply or "")
-            raw = parsed.get("segments") if isinstance(parsed, dict) else None
-            if not isinstance(raw, dict):
-                raise ValueError("AI returned an invalid review response")
-            for segment in batch:
-                verdict = raw.get(str(segment.get("idx")))
-                if isinstance(verdict, dict):
-                    decisions[segment["id"]] = verdict
-        except Exception as exc:
-            logging.warning(
-                "Translation repair review failed for project %s batch %s (%s)",
-                project_id,
-                offset // batch_size + 1,
-                type(exc).__name__,
-            )
-            # Nothing is written until all provider batches have returned successfully.
-            # Fail fast to avoid repeating slow network retries on a disconnected provider.
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "AI connection failed. No translation lines were changed. "
-                    "Check Settings → Test connection, then try the repair again."
-                ),
-            ) from None
-
-    changed_ids: set[int] = set()
-    reviewed_ids: set[int] = set()
-    passed_ids: set[int] = set()  # LLM "pass" verdicts: exempt from re-flagging below
-    for segment in targets:
-        verdict = decisions.get(segment["id"])
-        if not verdict:
-            continue
-        action = str(verdict.get("action") or "review").lower()
-        original = str(segment.get("text_km_final") or "").strip()
-        candidate = str(verdict.get("text") or "").strip()
-        if action == "pass" and valid_khmer(original):
-            db.clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
-            reviewed_ids.add(segment["id"])
-            passed_ids.add(segment["id"])
-        elif action == "fix":
-            # Do not discard a fix solely because it still contains foreign
-            # script on first check: strip the foreign characters and accept
-            # the cleaned line if it is valid Khmer. Only a candidate that is
-            # still invalid after cleanup keeps its flag.
-            cleaned = FOREIGN_SCRIPT_RE.sub("", candidate).strip()
-            accepted = candidate if valid_khmer(candidate) else (cleaned if valid_khmer(cleaned) else "")
-            if not accepted:
-                continue
-            candidate = accepted
-            db.clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
-            reviewed_ids.add(segment["id"])
-            if candidate != original:
-                db.add_version(segment["id"], "ai_repair", original)
-                db.update_segment(
-                    segment["id"],
-                    text_km_final=candidate,
-                    refined=1,
-                    tts_path=None,
-                    tts_duration=None,
-                    tts_status="pending",
-                )
-                segment["text_km_final"] = candidate
-                segment["tts_path"] = None
-                segment["tts_duration"] = None
-                segment["tts_status"] = "pending"
-                changed_ids.add(segment["id"])
-
-    # Re-run the deterministic checks on the new text, but do not re-add the
-    # numbers/glossary flags the LLM just reviewed and passed: that was the
-    # pass -> re-add loop that kept repaired segments blocked forever.
-    refresh_basic_flags(
-        project_id,
-        segments,
-        exempt={segment_id: {"numbers", "glossary"} for segment_id in passed_ids},
-    )
+    changed_ids = result.get("changed_ids") or []
     reprocess_started = False
-    if changed_ids:
-        db.update_project(project_id, status="ready", export_path=None, error=None)
-        jobs.reset_from(project_id, "tts")
-        reprocess_started = jobs.start(project_id, resume=True)
+    reprocess_error: str | None = None
+    if changed_ids and start_reprocess:
+        try:
+            db.update_project(project_id, status="ready", export_path=None, error=None)
+            jobs.reset_from(project_id, "tts")
+            reprocess_started = jobs.start(project_id, resume=True)
+        except Exception as exc:
+            # The repair itself is saved; only the TTS restart failed, so
+            # report success with a clear next step instead of a bare 500.
+            LOGGER.exception("Translation repair could not restart TTS for project %s", project_id)
+            reprocess_error = "ការជួសជុលបានរក្សាទុក ប៉ុន្តែការចាប់ផ្តើមបង្កើតសំឡេងឡើងវិញបរាជ័យ។ សូមចុច Resume នៅទំព័រ Processing។"
 
-    current_flags = db.get_flags(project_id)
     return {
         "ok": True,
-        "reviewed": len(reviewed_ids),
-        "changed": len(changed_ids),
-        "locked": len(locked),
-        "remaining": translation_issue_count(current_flags, segments),
+        "reviewed": result.get("reviewed", 0),
+        "changed": result.get("changed", 0),
+        "locked": result.get("locked", 0),
+        "remaining": result.get("remaining", 0),
         "reprocess_started": reprocess_started,
-        "coverage": coverage_of(segments),
+        "reprocess_error": reprocess_error,
+        "coverage": result.get("coverage", 0.0),
+        "details": {
+            "fixed": result.get("fixed") or [],
+            "passed": result.get("passed") or [],
+            "needs_human": result.get("needs_human") or [],
+            "skipped": result.get("skipped") or 0,
+        },
     }
-
 
 @app.post("/api/projects/{project_id}/verify")
 async def verify_project(project_id: str) -> dict[str, Any]:
@@ -1712,7 +1652,9 @@ async def verify_project(project_id: str) -> dict[str, Any]:
 
     project = db.get_project(project_id)
     try:
-        await verify_stage.run(project, _noop)
+        # Check only: the /verify endpoint must not start the auto-repair
+        # loop (that runs inside the pipeline's verify stage).
+        await verify_stage.run(project, _noop, auto_repair=False)
     except Exception as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     segments = db.get_segments(project_id)
@@ -1903,6 +1845,7 @@ class ExportBody(BaseModel):
     original_volume: float = 0.12
     include_source: bool = False
     override_coverage: bool = False
+    auto_fix: bool = True
     subtitle_placement: str = "bottom"
     cover_original: bool = False
     cover_mode: str = "blur"
@@ -2155,6 +2098,61 @@ def _speech_windows(clips: list[tuple[dict, Path]]) -> dict[int, float]:
     return windows
 
 
+def _export_error_message(exc: BaseException) -> tuple[int, str]:
+    """Map an export failure to (HTTP status, Khmer message for the UI).
+
+    Known render failures get a clear Khmer explanation instead of a bare
+    HTTP 500; anything unknown keeps its (truncated) message so the cause
+    is still visible. Callers must log the full traceback with
+    LOGGER.exception before using this — this helper only shapes the reply.
+    """
+    if isinstance(exc, HTTPException):
+        return exc.status_code, str(exc.detail)
+    text = (str(exc) or type(exc).__name__).strip()
+    lowered = text.lower()
+    # "source video" must be checked before the generic FFmpeg branch: the
+    # missing-FFmpeg/source message itself contains the word "ffmpeg".
+    if "source video" in lowered:
+        return 503, "មិនអាចនាំចេញ MP4 បានទេ ព្រោះរកមិនឃើញ FFmpeg ឬឯកសារវីដេអូដើម។ សូមពិនិត្យការដំឡើង FFmpeg និងឯកសារវីដេអូដើម។"
+    if (
+        "ffmpeg" in lowered
+        or "mp4 rendering failed" in lowered
+        or "audio mixing" in lowered
+        or "mixed khmer audio" in lowered
+        or "audio chunk" in lowered
+    ):
+        return 502, "FFmpeg នាំចេញវីដេអូមិនបានសម្រេច។ សូមមើល log ក្នុង backend terminal រួចព្យាយាមម្ដងទៀត។"
+    if (
+        "khmer audio" in lowered
+        or "no khmer dialogue audio" in lowered
+        or "could not measure synthesized audio" in lowered
+    ):
+        return 409, "នៅមានប្រយោគខ្វះសំឡេងខ្មែរ។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។"
+    if "valid duration" in lowered:
+        return 409, "មិនអាចកំណត់រយៈពេលវីដេអូបានទេ។ សូមពិនិត្យឯកសារវីដេអូដើម។"
+    if isinstance(exc, OSError):
+        return 500, "មិនអាចសរសេរឯកសារនាំចេញបានទេ។ សូមពិនិត្យទំហំ disk និងសិទ្ធិសរសេរឯកសារ។"
+    if text:
+        return 500, f"ការនាំចេញបរាជ័យ៖ {text[:200]}"
+    return 500, "ការនាំចេញបរាជ័យដោយមិនដឹងមូលហេតុ។ សូមមើល log ក្នុង backend terminal។"
+
+
+def _is_finite_number(value: Any) -> bool:
+    """True when a segment timestamp is a real finite number."""
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _safe_int(value: Any) -> int:
+    """Best-effort int for a database idx; never raises."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _render_audio_track(
     ffmpeg: str,
     clips: list[tuple[dict, Path]],
@@ -2388,23 +2386,49 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
     ffmpeg = ffmpeg_path()
     source = _source_file(project)
     if not ffmpeg or not source:
-        raise RuntimeError("FFmpeg or the source video is unavailable for MP4 export.")
+        raise HTTPException(
+            status_code=503,
+            detail="មិនអាចនាំចេញ MP4 បានទេ ព្រោះរកមិនឃើញ FFmpeg ឬឯកសារវីដេអូដើម។ សូមពិនិត្យការដំឡើង FFmpeg និងឯកសារវីដេអូដើម។",
+        )
     clips = []
     for segment in segments:
         if segment.get("non_dialogue"):
             continue
+        # Same rule as the missing-audio pre-check in _export_project: a
+        # segment with no Khmer text has no audio to render and is skipped,
+        # so an empty line can never crash the whole MP4 render.
+        if not (segment.get("text_km_final") or "").strip():
+            continue
+        try:
+            segment_start = float(segment.get("start"))
+            segment_end = float(segment.get("end"))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail=f"ប្រយោគទី {segment.get('idx', 0) + 1} មិនមានពេលវេលាចាប់ផ្តើម/បញ្ចប់ត្រឹមត្រូវ។ សូមពិនិត្យប្រយោគនោះក្នុង Editor។",
+            ) from None
+        if not (math.isfinite(segment_start) and math.isfinite(segment_end)):
+            raise HTTPException(
+                status_code=409,
+                detail=f"ប្រយោគទី {segment.get('idx', 0) + 1} មិនមានពេលវេលាចាប់ផ្តើម/បញ្ចប់ត្រឹមត្រូវ។ សូមពិនិត្យប្រយោគនោះក្នុង Editor។",
+            )
         if not segment.get("tts_path"):
-            raise RuntimeError(
-                f"Missing Khmer audio for segment {segment['idx'] + 1}."
+            raise HTTPException(
+                status_code=409,
+                detail=f"ប្រយោគទី {segment['idx'] + 1} ខ្វះសំឡេងខ្មែរ។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។",
             )
         clip = resolve_media_file(segment["tts_path"])
         if not clip.is_file():
-            raise RuntimeError(
-                f"Khmer audio is missing for segment {segment['idx'] + 1}."
+            raise HTTPException(
+                status_code=409,
+                detail=f"សំឡេងខ្មែរសម្រាប់ប្រយោគទី {segment['idx'] + 1} មិនមានទេ។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។",
             )
         clips.append((segment, clip))
     if not clips:
-        raise RuntimeError("No Khmer dialogue audio is available for MP4 export.")
+        raise HTTPException(
+            status_code=409,
+            detail="មិនមានសំឡេងខ្មែរសម្រាប់នាំចេញវីដេអូទេ។ សូមបង្កើត TTS សម្រាប់ប្រយោគជាមុនសិន។",
+        )
 
     out_dir = exports_dir(project["id"])
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2435,10 +2459,18 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
             detail="The separated background audio is invalid or does not match the video duration.",
         )
     duration = source_duration or background_duration or max(
-        float(segment["end"]) for segment, _ in clips
+        (
+            float(segment["end"])
+            for segment, _ in clips
+            if _is_finite_number(segment.get("end"))
+        ),
+        default=0.0,
     )
     if not math.isfinite(duration) or duration <= 0:
-        raise RuntimeError("Could not determine a valid duration for the output video.")
+        raise HTTPException(
+            status_code=409,
+            detail="មិនអាចកំណត់រយៈពេលវីដេអូបានទេ។ សូមពិនិត្យឯកសារវីដេអូដើម។",
+        )
 
     logo_bytes = None
     if body.logo_data:
@@ -2613,14 +2645,21 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
             prefix="khmerdub-render-", dir=str(out_dir)
         ) as temporary:
             work_dir = Path(temporary)
-            audio_track = _render_audio_track(
-                ffmpeg,
-                clips,
-                background if has_background else None,
-                duration,
-                body.original_volume,
-                work_dir,
-            )
+            try:
+                audio_track = _render_audio_track(
+                    ffmpeg,
+                    clips,
+                    background if has_background else None,
+                    duration,
+                    body.original_volume,
+                    work_dir,
+                )
+            except RuntimeError as exc:
+                LOGGER.exception("Khmer audio mixing failed for project %s", project["id"])
+                raise HTTPException(
+                    status_code=502,
+                    detail="ការបញ្ចូលសំឡេងខ្មែរបរាជ័យ។ សូមមើល log ក្នុង backend terminal រួចព្យាយាមម្ដងទៀត។",
+                ) from exc
             logo_path = None
             if logo_bytes:
                 logo_path = work_dir / "creator_logo.png"
@@ -2660,15 +2699,19 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
             )
             subprocess.run(args, capture_output=True, timeout=6 * 60 * 60, check=True)
             if not temporary_output.is_file() or temporary_output.stat().st_size <= 0:
-                raise RuntimeError("FFmpeg finished without producing an MP4 file.")
+                raise HTTPException(
+                    status_code=502,
+                    detail="FFmpeg បានបញ្ចប់ដោយមិនបានបង្កើតឯកសារ MP4 ទេ។ សូមមើល log ក្នុង backend terminal រួចព្យាយាមម្ដងទៀត។",
+                )
             os.replace(temporary_output, out)
             temporary_output = None
         return out
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
         LOGGER.error("MP4 render failed for project %s: %s", project["id"], stderr)
-        raise RuntimeError(
-            f"MP4 rendering failed: {(stderr or '').strip()[-4000:]}"
+        raise HTTPException(
+            status_code=502,
+            detail="FFmpeg នាំចេញវីដេអូមិនបានសម្រេច។ សូមមើល log ក្នុង backend terminal រួចព្យាយាមម្ដងទៀត។",
         ) from exc
     except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         LOGGER.exception("MP4 render failed for project %s: %s", project["id"], exc)
@@ -2676,6 +2719,492 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
     finally:
         if temporary_output and temporary_output.exists():
             temporary_output.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Export Auto-Fix
+#
+# When a user presses Export with auto_fix on (the default), the export does
+# not fail on the first problem it meets. Instead it diagnoses the project,
+# fixes what it can fix on its own — missing voice audio (real Edge TTS),
+# flagged translation lines (the same AI repair as the Repair button), and
+# missing/invalid timestamps — and only then exports. If a problem cannot be
+# fixed automatically, the export still stops, with a clear Khmer message
+# saying exactly what is still missing and which button to press.
+#
+# Safety rules (never break these):
+# - Never delete a segment, never invent a translation, never fake audio
+#   (no demo/silent tones in a real export), never silently skip dialogue.
+# - A failed auto-fix never claims success: the export still fails, with the
+#   list of what is still missing.
+# ---------------------------------------------------------------------------
+
+AUTO_FIX_MAX_ATTEMPTS = 2
+
+
+def _new_autofix_report() -> dict[str, Any]:
+    """Empty auto-fix report, shared by the export job and the UI."""
+    return {
+        "problems": [],
+        "fixed": [],
+        "still_missing": [],
+        "audio": None,
+        "repair": None,
+        "timestamps_fixed": 0,
+        "attempts": 0,
+    }
+
+
+def _note(report: dict[str, Any], key: str, text: str) -> None:
+    """Append a Khmer note to a report list, without duplicates."""
+    items = report.setdefault(key, [])
+    if text and text not in items:
+        items.append(text)
+
+
+def _missing_audio_segments(project_id: str, segments: list[dict]) -> list[dict]:
+    """Spoken segments whose Khmer voice audio is missing or unreadable.
+
+    This is the exact rule the export gate uses, so auto-fix and the gate
+    can never disagree about what is missing.
+    """
+    missing: list[dict] = []
+    for seg in segments:
+        if seg.get("non_dialogue"):
+            continue
+        if not (seg.get("text_km_final") or "").strip():
+            continue
+        tts_path = seg.get("tts_path")
+        if not tts_path:
+            missing.append(seg)
+            continue
+        try:
+            audio_file = resolve_media_file(tts_path)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            missing.append(seg)
+            continue
+        if not audio_file.is_file():
+            missing.append(seg)
+    return missing
+
+
+def _valid_time_pair(seg: dict) -> bool:
+    """True when a segment has a real start/end pair (end after start)."""
+    return (
+        _is_finite_number(seg.get("start"))
+        and _is_finite_number(seg.get("end"))
+        and float(seg["end"]) > float(seg["start"]) >= 0
+    )
+
+
+def _autofix_timestamps(project_id: str, segments: list[dict]) -> int:
+    """Fill missing/invalid start/end times from neighbouring segments.
+
+    A bad time is repaired from the previous segment's end and the next
+    segment's start; when no neighbour has a valid time, the end is estimated
+    from the line length (1-8s). Valid times are never overwritten.
+    Returns how many segments were fixed.
+    """
+    ordered = sorted(segments, key=lambda item: _safe_int(item.get("idx")))
+    fixed = 0
+    for position, seg in enumerate(ordered):
+        if _valid_time_pair(seg):
+            continue
+        prev_end: float | None = None
+        for prev in reversed(ordered[:position]):
+            if _valid_time_pair(prev):
+                prev_end = float(prev["end"])
+                break
+        next_start: float | None = None
+        for nxt in ordered[position + 1:]:
+            if _valid_time_pair(nxt):
+                next_start = float(nxt["start"])
+                break
+        start = prev_end if prev_end is not None else 0.0
+        if next_start is not None and next_start > start:
+            end = next_start
+        else:
+            text = (seg.get("text_km_final") or seg.get("text_zh") or "")
+            end = start + max(1.0, min(8.0, len(text) * 0.08))
+        if end <= start:
+            end = start + 1.0
+        start = round(start, 3)
+        end = round(end, 3)
+        db.update_segment(seg["id"], start=start, end=end)
+        seg["start"] = start
+        seg["end"] = end
+        fixed += 1
+    return fixed
+
+
+_TTS_FAILURE_KIND_LABELS: dict[str, tuple[str, str]] = {
+    "rate_limited": (
+        "Edge TTS quota/rate limit អស់ហើយ",
+        "សូមរង់ចាំមួយសន្ទុះ រួចចុចនាំចេញម្ដងទៀត។",
+    ),
+    "network": (
+        "មិនអាចភ្ជាប់ទៅ Edge TTS បានទេ (បណ្ដាញ/អ៊ីនធឺណិត)",
+        "សូមពិនិត្យអ៊ីនធឺណិត, firewall ឬ VPN រួចចុចនាំចេញម្ដងទៀត។",
+    ),
+    "timeout": (
+        "Edge TTS មិនឆ្លើយតបទាន់ពេល (timeout)",
+        "សូមពិនិត្យអ៊ីនធឺណិត រួចចុចនាំចេញម្ដងទៀត។",
+    ),
+    "invalid": (
+        "Edge TTS បានបដិសេធសំណើ (សំឡេង ឬអត្ថបទមិនត្រឹមត្រូវ)",
+        "សូមពិនិត្យការកំណត់សំឡេងក្នុង Settings រួចចុចនាំចេញម្ដងទៀត។",
+    ),
+}
+
+
+def _tts_failure_message(summary: dict[str, Any], still_missing: int) -> str:
+    """Khmer reason for a voice run that finished without generating audio.
+
+    The TTS stage completes normally even when every segment fails
+    (failures are flagged per segment), so without this the auto-fix
+    report would say "still missing" with no reason at all — and the
+    user would click Export again and again with no idea what is wrong.
+    """
+    failures = summary.get("errors_by_kind") or {}
+    if failures:
+        kind = max(failures, key=lambda item: failures[item])
+        count = int(failures[kind])
+    else:
+        kind, count = "other", still_missing
+    label, advice = _TTS_FAILURE_KIND_LABELS.get(
+        kind,
+        (
+            "ការបង្កើតសំឡេងបរាជ័យ",
+            "សូមពិនិត្យ log ក្នុង backend terminal រួចចុចនាំចេញម្ដងទៀត។",
+        ),
+    )
+    detail = f"Edge TTS បរាជ័យ {still_missing} ប្រយោគ — មូលហេតុចម្បង៖ {label}"
+    if count and count != still_missing:
+        detail += f" ({count} ប្រយោគ)"
+    return f"{detail}។ {advice}"
+
+
+async def _autofix_missing_audio(
+    project_id: str, on_phase: Any
+) -> dict[str, Any]:
+    """Generate real Khmer voice audio for segments that lack it.
+
+    Runs the real TTS stage (same voices, same per-speaker assignment),
+    which only synthesises segments without reusable audio. Never uses demo
+    tones for a real project. Returns counts plus a Khmer error when the
+    voice could not be generated.
+    """
+    project = db.get_project(project_id)
+    if not project:
+        return {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": "រកមិនឃើញគម្រោង"}
+    segments = db.get_segments(project_id)
+    missing = _missing_audio_segments(project_id, segments)
+    if not missing:
+        return {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": None}
+    if jobs.is_running(project_id):
+        return {
+            "attempted": False,
+            "missing_before": len(missing),
+            "generated": 0,
+            "still_missing": len(missing),
+            "error": "គម្រោងកំពុងដំណើរការ សូមរង់ចាំឱ្យចប់សិន រួចចុចនាំចេញម្ដងទៀត។",
+        }
+    if config.DEMO_ENABLED and (project.get("source_type") != "demo"):
+        return {
+            "attempted": False,
+            "missing_before": len(missing),
+            "generated": 0,
+            "still_missing": len(missing),
+            "error": "មិនអាចបង្កើតសំឡេងពិតបានទេ ពេល DEMO បើក។ សូមបិទ DEMO ហើយព្យាយាមម្ដងទៀត។",
+        }
+    total_missing = len(missing)
+
+    async def _report(pct: float, **kwargs: Any) -> None:
+        done = kwargs.get("items_done")
+        total = kwargs.get("items_total")
+        if done is not None and total:
+            on_phase(f"AI កំពុងបង្កើតសំឡេងខ្មែរ… {done}/{total} ប្រយោគ")
+        else:
+            on_phase("AI កំពុងបង្កើតសំឡេងខ្មែរ…")
+
+    error: str | None = None
+    summary: dict[str, Any] = {}
+    try:
+        summary = await run_tts_stage(project, _report) or {}
+    except TTSRateLimitError as exc:
+        LOGGER.warning("Auto-fix TTS paused by rate limit for project %s", project_id)
+        if exc.retry_after:
+            error = (
+                "Edge TTS quota/rate limit អស់ហើយ។ សូមរង់ចាំប្រហែល "
+                f"{max(1, int(exc.retry_after))} វិនាទី រួចចុចនាំចេញម្ដងទៀត។"
+            )
+        else:
+            error = "Edge TTS quota/rate limit អស់ហើយ។ សូមរង់ចាំមួយសន្ទុះ រួចចុចនាំចេញម្ដងទៀត។"
+    except asyncio.CancelledError:
+        error = "ការបង្កើតសំឡេងត្រូវបានបោះបង់។ សូមចុចនាំចេញម្ដងទៀត។"
+    except Exception:
+        LOGGER.exception("Auto-fix TTS failed for project %s", project_id)
+        error = "ការបង្កើតសំឡេងបរាជ័យ។ សូមពិនិត្យអ៊ីនធឺណិត និង Edge TTS រួចចុចនាំចេញម្ដងទៀត។"
+    still = _missing_audio_segments(project_id, db.get_segments(project_id))
+    # The TTS stage "completes" even when every segment fails (each failure
+    # is only flagged per segment), so a run with generated == 0 and no
+    # exception must still explain WHY — otherwise the user sees "still
+    # missing" with no reason and clicks Export again for nothing.
+    if still and error is None:
+        error = _tts_failure_message(summary, len(still))
+    return {
+        "attempted": True,
+        "missing_before": total_missing,
+        "generated": max(0, total_missing - len(still)),
+        "still_missing": len(still),
+        "error": error,
+        "failures": summary.get("errors_by_kind") or {},
+        "first_error": summary.get("first_error"),
+    }
+
+
+_FLAG_KIND_LABELS: dict[str, str] = {
+    "missing_translation": "គ្មានអត្ថបទខ្មែរ",
+    "foreign_script": "អក្សរភាសាផ្សេង",
+    "meaning": "អត្ថន័យ",
+    "numbers": "លេខ",
+    "glossary": "វាក្យសព្ទ",
+}
+
+
+def _remaining_flags_note(
+    project_id: str, segments: list[dict], remaining: int
+) -> str:
+    """Name the exact lines and rules still blocking the export.
+
+    A bare "N lines left to fix by hand" tells the user nothing about
+    WHICH lines or WHAT is wrong with them, so the same lines keep
+    blocking every export. List the first few with their flag kinds.
+    """
+    by_id = {seg["id"]: seg for seg in segments}
+    flags = db.get_flags(project_id)
+    kinds_by_segment: dict[int, set[str]] = {}
+    for flag in flags:
+        seg_id = flag.get("segment_id")
+        kind = str(flag.get("kind") or "")
+        if kind in TRANSLATION_FLAG_KINDS and seg_id in by_id:
+            kinds_by_segment.setdefault(int(seg_id), set()).add(kind)
+    review_memory = db.get_repair_review(project_id)
+    lines: list[str] = []
+    for seg_id in sorted(kinds_by_segment, key=lambda sid: _safe_int(by_id[sid].get("idx"))):
+        labels = ", ".join(
+            _FLAG_KIND_LABELS.get(k, k) for k in sorted(kinds_by_segment[seg_id])
+        )
+        line = f"#{_safe_int(by_id[seg_id].get('idx')) + 1} ({labels})"
+        state = review_memory.get(seg_id) or {}
+        if state.get("needs_human") and state.get("last_reason"):
+            # The exact reason this line needs a human — not just a count.
+            line += f" — {state['last_reason']}"
+        lines.append(line)
+    total = len(lines) or int(remaining)
+    if not lines:
+        return f"នៅសល់ {total} ប្រយោគត្រូវកែដោយដៃ — សូមកែក្នុង Editor ឬធីក 'នាំចេញទោះបីជាមានសញ្ញា' នៅទំព័រនាំចេញ។"
+    shown = ", ".join(lines[:6])
+    extra = f" និង {total - 6} ទៀត" if total > 6 else ""
+    return (
+        f"នៅសល់ {total} ប្រយោគត្រូវកែដោយដៃ៖ {shown}{extra} — "
+        "សូមកែក្នុង Editor ឬធីក 'នាំចេញទោះបីជាមានសញ្ញា' នៅទំព័រនាំចេញ។"
+    )
+
+
+def _autofix_before_export(
+    project_id: str, on_phase: Any, report: dict[str, Any]
+) -> None:
+    """Diagnose the project and fix what can be fixed automatically.
+
+    Order matters: timestamps first, then AI repair (which can clear voice
+    clips for fixed lines), then voice generation for everything still
+    missing. Missing Khmer text is never invented — it is only reported.
+    The report is updated in place.
+    """
+    project = db.get_project(project_id)
+    if not project:
+        _note(report, "still_missing", "រកមិនឃើញគម្រោង")
+        return
+    segments = db.get_segments(project_id)
+    if not segments:
+        _note(report, "still_missing", "មិនទាន់មានប្រយោគសម្រាប់នាំចេញ")
+        return
+    refresh_basic_flags(project_id, segments)
+
+    # 1. Missing/invalid timestamps.
+    bad_times = [seg for seg in segments if not _valid_time_pair(seg)]
+    if bad_times:
+        _note(report, "problems", f"ពេលវេលាមិនត្រឹមត្រូវ {len(bad_times)} ប្រយោគ")
+        try:
+            fixed = _autofix_timestamps(project_id, segments)
+        except Exception:
+            LOGGER.exception("Auto-fix timestamps failed for project %s", project_id)
+            fixed = 0
+        report["timestamps_fixed"] = report.get("timestamps_fixed", 0) + fixed
+        if fixed:
+            _note(report, "fixed", f"បានបំពេញពេលវេលា {fixed} ប្រយោគ")
+
+    # 2. Flagged translation lines — same AI repair as the Repair button.
+    flags = db.get_flags(project_id)
+    issues = translation_issue_count(flags, segments)
+    if issues:
+        _note(report, "problems", f"ប្រយោគមានសញ្ញាបញ្ហាបកប្រែ {issues} ប្រយោគ")
+        if report.get("repair_attempted"):
+            # Re-running the same review cannot fix lines the AI already
+            # left for manual review; the first attempt already reported them.
+            pass
+        elif jobs.is_running(project_id):
+            _note(report, "still_missing", "គម្រោងកំពុងដំណើរការ — មិនអាចជួសជុលដោយ AI បានទេ។ សូមរង់ចាំឱ្យចប់សិន។")
+        elif not llm_provider.is_live(db.get_settings()):
+            _note(report, "still_missing", "មិនមាន AI provider — សូមភ្ជាប់ API key ក្នុង Settings រួចចុចនាំចេញម្ដងទៀត។")
+        else:
+            on_phase("AI កំពុងពិនិត្យ និងកែប្រយោគដែលមានបញ្ហា…")
+            report["repair_attempted"] = True
+            try:
+                result = asyncio.run(
+                    _repair_flagged_segments(project_id, start_reprocess=False)
+                )
+                report["repair"] = result
+                if result.get("reviewed"):
+                    _note(report, "fixed", f"AI បានពិនិត្យ {result['reviewed']} ប្រយោគ")
+                if result.get("changed"):
+                    _note(report, "fixed", f"AI បានកែ {result['changed']} ប្រយោគ")
+                if result.get("remaining"):
+                    _note(
+                        report,
+                        "still_missing",
+                        _remaining_flags_note(
+                            project_id, segments, int(result["remaining"])
+                        ),
+                    )
+            except HTTPException as exc:
+                _note(report, "still_missing", str(exc.detail))
+            except Exception:
+                LOGGER.exception("Auto-fix AI repair failed for project %s", project_id)
+                _note(report, "still_missing", "AI ជួសជុលបរាជ័យ — សូមចុច AI ពិនិត្យ និងកែបញ្ហា")
+
+    # 3. Missing Khmer voice audio — after repair, which may clear clips.
+    if report.get("audio_failed"):
+        # A previous attempt already tried (and failed) to generate the
+        # voice; do not burn the quota again — just re-count what is missing.
+        still = _missing_audio_segments(project_id, db.get_segments(project_id))
+        if still:
+            _note(report, "still_missing", f"នៅសល់ {len(still)} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
+    else:
+        on_phase("AI កំពុងពិនិត្យសំឡេងខ្មែរ…")
+        try:
+            audio = asyncio.run(_autofix_missing_audio(project_id, on_phase))
+        except Exception:
+            LOGGER.exception("Auto-fix voice check failed for project %s", project_id)
+            audio = {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": "ពិនិត្យសំឡេងបរាជ័យ។ សូមពិនិត្យ log ក្នុង backend terminal។"}
+        report["audio"] = audio
+        if audio.get("missing_before"):
+            _note(report, "problems", f"ខ្វះសំឡេងខ្មែរ {audio['missing_before']} ប្រយោគ")
+            if audio.get("generated"):
+                _note(report, "fixed", f"បានបង្កើតសំឡេងខ្មែរ {audio['generated']} ប្រយោគ")
+            if audio.get("still_missing"):
+                report["audio_failed"] = True
+                _note(report, "still_missing", f"នៅសល់ {audio['still_missing']} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
+            if audio.get("error"):
+                report["audio_failed"] = True
+                _note(report, "still_missing", audio["error"])
+
+    # 4. Missing Khmer text — never invent a translation; report only.
+    spoken = [seg for seg in db.get_segments(project_id) if not seg.get("non_dialogue")]
+    no_text = [seg for seg in spoken if not (seg.get("text_km_final") or "").strip()]
+    if no_text:
+        _note(report, "problems", f"ខ្វះអត្ថបទខ្មែរ {len(no_text)} ប្រយោគ")
+        shown = ", ".join(f"#{_safe_int(seg.get('idx')) + 1}" for seg in no_text[:10])
+        extra = f" និង {len(no_text) - 10} ទៀត" if len(no_text) > 10 else ""
+        _note(report, "still_missing", f"ប្រយោគ {shown}{extra} មិនមានអត្ថបទខ្មែរទេ — សូមបកប្រែឬវាយបញ្ចូលដោយដៃ")
+
+
+def _export_failure_is_fixable(
+    exc: HTTPException, report: dict[str, Any] | None = None
+) -> bool:
+    """True when an export failure is one auto-fix can still address.
+
+    Missing audio, coverage/translation flags and bad timestamps are
+    fixable; FFmpeg/render failures, validation errors and missing projects
+    are not — retrying those would only fail the same way. A failure is
+    also NOT fixable when the matching fix already ran in this export and
+    failed: the second attempt would repeat the same fix and fail the
+    same way, so the export must stop and tell the user what is still
+    needed instead of looping.
+    """
+    if exc.status_code != 409:
+        return False
+    detail = str(exc.detail or "")
+    if report is not None:
+        if (
+            ("សញ្ញាបញ្ហាបកប្រែ" in detail or "coverage" in detail)
+            and report.get("repair_attempted")
+        ):
+            return False
+        if "ខ្វះសំឡេង" in detail and report.get("audio_failed"):
+            return False
+    return any(
+        marker in detail
+        for marker in ("ខ្វះសំឡេង", "coverage", "សញ្ញាបញ្ហាបកប្រែ", "ពេលវេលា", "ខ្វះ/មាន script")
+    )
+
+
+def _export_with_autofix(
+    project_id: str,
+    body: ExportBody,
+    on_phase: Any = None,
+    report: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any], HTTPException | None]:
+    """Run an export with pre-export auto-fix and up to 2 attempts.
+
+    Returns (result, autofix_report, error): result is None on failure and
+    error is the final HTTPException; the report always lists what was
+    found, what was fixed and what is still missing. When a report is
+    passed in, it is updated in place so a polling UI sees progress live.
+    """
+    on_phase = on_phase or (lambda _phase: None)
+    report = report if report is not None else _new_autofix_report()
+    max_attempts = AUTO_FIX_MAX_ATTEMPTS if body.auto_fix else 1
+    last_error: HTTPException | None = None
+    for attempt in range(1, max_attempts + 1):
+        report["attempts"] = attempt
+        if body.auto_fix:
+            on_phase("AI កំពុងជួសជុល…")
+            try:
+                _autofix_before_export(project_id, on_phase, report)
+            except Exception:
+                LOGGER.exception("Auto-fix pre-check failed for project %s", project_id)
+                _note(report, "still_missing", "ការជួសជុលស្វ័យប្រវត្តិបរាជ័យ — សូមពិនិត្យ log ក្នុង backend terminal")
+        try:
+            result = _export_project(project_id, body)
+            return {**result, "autofix": report}, report, None
+        except HTTPException as exc:
+            last_error = exc
+            LOGGER.warning(
+                "Export attempt %d/%d failed for project %s: %s",
+                attempt, max_attempts, project_id, exc.detail,
+            )
+            if attempt < max_attempts and _export_failure_is_fixable(exc, report):
+                on_phase("AI កំពុងជួសជុល…")
+                continue
+            return None, report, exc
+        except Exception as exc:
+            LOGGER.exception(
+                "Export attempt %d/%d failed for project %s",
+                attempt, max_attempts, project_id,
+            )
+            status, message = _export_error_message(exc)
+            last_error = HTTPException(status_code=status, detail=message)
+            if attempt < max_attempts and status == 409:
+                on_phase("AI កំពុងជួសជុល…")
+                continue
+            return None, report, last_error
+    return None, report, last_error or HTTPException(
+        status_code=500, detail="ការនាំចេញបរាជ័យ។"
+    )
 
 
 @app.post("/api/projects/{project_id}/export")
@@ -2688,34 +3217,70 @@ def export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
             )
         _ACTIVE_EXPORTS.add(project_id)
     try:
-        return _export_project(project_id, body)
+        result, _report, error = _export_with_autofix(project_id, body)
+        if error is not None:
+            raise error
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # No bare 500: every unexpected export failure is logged with its
+        # full traceback and answered with a Khmer message the UI can show.
+        LOGGER.exception("Export failed for project %s", project_id)
+        status, message = _export_error_message(exc)
+        raise HTTPException(status_code=status, detail=message) from exc
     finally:
         with _EXPORT_LOCK:
             _ACTIVE_EXPORTS.discard(project_id)
 
 
 def _run_export_job(project_id: str, job_id: str, body: ExportBody) -> None:
+    def _set_job_phase(phase: str) -> None:
+        with _EXPORT_LOCK:
+            job = _EXPORT_JOBS.get(job_id)
+            if job:
+                job["phase"] = phase
+
+    # The report object is shared with the job dict by reference, so the
+    # polling UI sees auto-fix progress live while the job is running.
+    report = _new_autofix_report()
     with _EXPORT_LOCK:
         job = _EXPORT_JOBS.get(job_id)
         if job:
-            job.update(status="running", phase="កំពុងរៀបចំសំឡេង និងវីដេអូ")
+            job.update(
+                status="running",
+                phase="កំពុងរៀបចំសំឡេង និងវីដេអូ",
+                autofix=report,
+            )
     try:
-        result = _export_project(project_id, body)
+        result, report, error = _export_with_autofix(
+            project_id, body, on_phase=_set_job_phase, report=report
+        )
         with _EXPORT_LOCK:
             job = _EXPORT_JOBS.get(job_id)
             if job:
-                job.update(status="done", phase="បានបញ្ចប់", result=result, error=None)
-    except HTTPException as exc:
-        with _EXPORT_LOCK:
-            job = _EXPORT_JOBS.get(job_id)
-            if job:
-                job.update(status="failed", phase="បរាជ័យ", error=str(exc.detail))
+                if error is not None:
+                    job.update(
+                        status="failed",
+                        phase="បរាជ័យ",
+                        error=str(error.detail),
+                        autofix=report,
+                    )
+                else:
+                    job.update(
+                        status="done",
+                        phase="បានបញ្ចប់",
+                        result=result,
+                        error=None,
+                        autofix=report,
+                    )
     except Exception as exc:
         LOGGER.exception("Background export failed for project %s", project_id)
+        _, message = _export_error_message(exc)
         with _EXPORT_LOCK:
             job = _EXPORT_JOBS.get(job_id)
             if job:
-                job.update(status="failed", phase="បរាជ័យ", error=str(exc) or "Export failed.")
+                job.update(status="failed", phase="បរាជ័យ", error=message)
     finally:
         with _EXPORT_LOCK:
             _ACTIVE_EXPORTS.discard(project_id)
@@ -2736,6 +3301,7 @@ def start_export_job(project_id: str, body: ExportBody) -> dict[str, str]:
             "phase": "បានដាក់ក្នុងជួរ",
             "result": None,
             "error": None,
+            "autofix": _new_autofix_report(),
             "created_at": time.time(),
         }
     try:
@@ -2745,11 +3311,15 @@ def start_export_job(project_id: str, body: ExportBody) -> dict[str, str]:
             name=f"export-{project_id}",
             daemon=True,
         ).start()
-    except Exception:
+    except Exception as exc:
         with _EXPORT_LOCK:
             _ACTIVE_EXPORTS.discard(project_id)
             _EXPORT_JOBS.pop(job_id, None)
-        raise
+        LOGGER.exception("Could not start export thread for project %s", project_id)
+        raise HTTPException(
+            status_code=503,
+            detail="មិនអាចចាប់ផ្តើមការនាំចេញបានទេ។ សូមព្យាយាមម្ដងទៀត។",
+        ) from exc
     return {"job_id": job_id, "status": "queued"}
 
 
@@ -2767,6 +3337,7 @@ def get_export_job(project_id: str, job_id: str) -> dict[str, Any]:
             "phase": job.get("phase"),
             "result": job.get("result"),
             "error": job.get("error"),
+            "autofix": job.get("autofix"),
         }
 
 
@@ -2852,23 +3423,9 @@ def _export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
             ),
         )
     if body.format in {"mp4", "bundle"}:
-        missing_audio = []
-        for seg in spoken:
-            if not (seg.get("text_km_final") or "").strip():
-                continue
-            tts_path = seg.get("tts_path")
-            if not tts_path:
-                missing_audio.append(seg)
-                continue
-            try:
-                audio_file = resolve_media_file(tts_path)
-            except HTTPException as exc:
-                if exc.status_code != 404:
-                    raise
-                missing_audio.append(seg)
-                continue
-            if not audio_file.is_file():
-                missing_audio.append(seg)
+        # Same rule as export auto-fix (_missing_audio_segments), so the
+        # gate and the fixer can never disagree about what is missing.
+        missing_audio = _missing_audio_segments(project_id, segments)
         if missing_audio:
             raise HTTPException(
                 status_code=409,
@@ -3036,7 +3593,11 @@ def download_export(project_id: str, kind: str, request: Request) -> StreamingRe
     path = exports_dir(project_id) / Path(filename).name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="This export is not available")
-    size = path.stat().st_size
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        LOGGER.exception("Download stat failed for project %s kind %s", project_id, kind)
+        raise HTTPException(status_code=404, detail="This export is not available") from exc
     start, end, status = 0, max(0, size - 1), 200
     range_header = request.headers.get("range")
     if range_header:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import config
@@ -41,6 +42,23 @@ def classify_non_dialogue(
     if repeat_count >= 3 and len(clean) < 20:
         return "repeated"
     return None
+
+
+
+def _slice(ffmpeg: str, src: Path, dst: Path, start: float, duration: float) -> None:
+    """Fallback chunk slicer, used only when providers.stt has no transcribe_window.
+
+    This is the pre-fast-package behaviour (_slice + transcribe). It exists so
+    a partial install (fast pipeline/stt.py copied, old providers/stt.py kept)
+    degrades to the slower path instead of failing the whole STT stage with
+    "module 'providers.stt' has no attribute 'transcribe_window'".
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [ffmpeg, "-y", "-ss", str(start), "-t", str(duration), "-i", str(src), "-c", "copy", str(dst)],
+        capture_output=True,
+        timeout=600,
+    )
 
 
 def chunks_in_range(chunks: list[dict], limit: float) -> list[dict]:
@@ -171,21 +189,42 @@ async def run(project: dict, report: Reporter) -> None:
         async with semaphore:
             db.update_chunk(pid, idx, status="running", stt_status="running", error=None)
             try:
-                # Decode the window straight from full.wav: no per-chunk WAV
-                # file, no slice + second-decode round-trip per chunk.
-                rows = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        stt_provider.transcribe_window,
-                        full_audio,
-                        start=float(chunk["start"]),
-                        duration=float(chunk["end"]) - float(chunk["start"]),
-                        language=language,
-                        size=settings.get("stt_model"),
-                        device=settings.get("stt_device"),
-                        compute=settings.get("stt_compute"),
-                    ),
-                    timeout=config.STT_TIMEOUT_SECONDS,
-                )
+                # Fast path: decode the window straight from full.wav, no
+                # per-chunk WAV file, no slice + second-decode round-trip.
+                # Fallback: if providers/stt.py is the older copy without
+                # transcribe_window (partial install), slice the chunk and
+                # use transcribe() instead of failing the whole stage.
+                if hasattr(stt_provider, "transcribe_window"):
+                    rows = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            stt_provider.transcribe_window,
+                            full_audio,
+                            start=float(chunk["start"]),
+                            duration=float(chunk["end"]) - float(chunk["start"]),
+                            language=language,
+                            size=settings.get("stt_model"),
+                            device=settings.get("stt_device"),
+                            compute=settings.get("stt_compute"),
+                        ),
+                        timeout=config.STT_TIMEOUT_SECONDS,
+                    )
+                    audio_name = "full.wav"
+                else:
+                    audio_path = chunk_dir / f"chunk_{idx:04d}.wav"
+                    if not audio_path.exists():
+                        _slice(media.ensure_ffmpeg(), full_audio, audio_path, float(chunk["start"]), float(chunk["end"]) - float(chunk["start"]))
+                    rows = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            stt_provider.transcribe,
+                            audio_path,
+                            language=language,
+                            size=settings.get("stt_model"),
+                            device=settings.get("stt_device"),
+                            compute=settings.get("stt_compute"),
+                        ),
+                        timeout=config.STT_TIMEOUT_SECONDS,
+                    )
+                    audio_name = audio_path.name
             except asyncio.TimeoutError as exc:
                 db.update_chunk(pid, idx, status="error", stt_status="error", error="timeout")
                 raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: timeout លើស {config.STT_TIMEOUT_SECONDS} វិនាទី") from exc
@@ -195,7 +234,7 @@ async def run(project: dict, report: Reporter) -> None:
             temporary_json = out_json.with_suffix(".json.tmp")
             temporary_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
             temporary_json.replace(out_json)
-            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path="full.wav")
+            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path=audio_name)
         async with progress_lock:
             done += 1
             await report(

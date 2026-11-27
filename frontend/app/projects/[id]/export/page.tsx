@@ -44,6 +44,60 @@ const KIND_ICON: Record<string, React.ElementType> = {
   subtitle: FileText,
 };
 
+// Auto-fix report returned by the backend export job: what was found,
+// what the AI fixed on its own, and what still needs the user.
+type AutofixReport = {
+  problems: string[];
+  fixed: string[];
+  still_missing: string[];
+  attempts?: number;
+  audio?: {
+    generated?: number;
+    still_missing?: number;
+    // Exact TTS failure reason in Khmer (quota / network / timeout /
+    // voice rejected), plus per-kind failure counts — so the panel can
+    // tell the user WHY the voice is still missing instead of only
+    // repeating the missing count.
+    error?: string | null;
+    failures?: Record<string, number>;
+  } | null;
+  repair?: { reviewed?: number; changed?: number; remaining?: number } | null;
+  timestamps_fixed?: number;
+};
+
+// Per-line result of one AI repair run: which lines were fixed, which the
+// AI passed, and which still need a human (with the exact reason) — so the
+// user sees WHY lines remain instead of only a count that never changes.
+type RepairNeed = {
+  idx: number;
+  segment_id?: number;
+  kinds?: string[];
+  reason?: string;
+};
+
+type RepairDetails = {
+  fixed?: Array<{ idx: number }>;
+  passed?: number[];
+  needs_human?: RepairNeed[];
+  skipped?: number;
+};
+
+const TRANSLATION_FLAG_KINDS = new Set([
+  "missing_translation",
+  "foreign_script",
+  "meaning",
+  "numbers",
+  "glossary",
+]);
+
+const FLAG_KIND_LABELS: Record<string, string> = {
+  missing_translation: "គ្មានអត្ថបទខ្មែរ",
+  foreign_script: "អក្សរភាសាផ្សេង",
+  meaning: "អត្ថន័យ",
+  numbers: "លេខ",
+  glossary: "វាក្យសព្ទ",
+};
+
 export default function ExportPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -67,8 +121,12 @@ export default function ExportPage() {
   const [volume, setVolume] = useState(12);
   const [exporting, setExporting] = useState(false);
   const [exportPhase, setExportPhase] = useState("");
+  const [autoFix, setAutoFix] = useState(true);
+  const [exportAnyway, setExportAnyway] = useState(false);
+  const [autofixReport, setAutofixReport] = useState<AutofixReport | null>(null);
   const [checkingReady, setCheckingReady] = useState(false);
   const [repairingIssues, setRepairingIssues] = useState(false);
+  const [repairResult, setRepairResult] = useState<RepairDetails | null>(null);
   const [result, setResult] = useState<ExportResult | null>(null);
   const [coverage, setCoverage] = useState<{
     coverage: number;
@@ -76,8 +134,51 @@ export default function ExportPage() {
     total: number;
     blocking: boolean;
     translation_issues: number;
+    flags?: Array<{ segment_id: number; kind: string; reason?: string }>;
   } | null>(null);
   const [deleteAfterDownload, setDeleteAfterDownload] = useState(true);
+
+  // The API client formats a bare HTTP failure as "មានបញ្ហា (500)" and drops
+  // the server's message. Read the server's Khmer `detail` back out of the
+  // thrown error (the client attaches the parsed response body as `details`)
+  // so the toast shows the real reason instead of just "(500)".
+  const serverErrorText = (err: unknown, fallback: string) => {
+    const withDetails = err as { details?: { detail?: unknown }; detail?: unknown } | null;
+    const detail = withDetails?.details?.detail ?? withDetails?.detail;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    const message = err instanceof Error ? err.message : "";
+    if (/^មានបញ្ហា \(\d{3}\)$/.test(message.trim())) {
+      return `${fallback} សូមមើល log ក្នុង backend terminal ដើម្បីដឹងមូលហេតុពិតប្រាកដ។`;
+    }
+    return message || fallback;
+  };
+
+  // Remaining flagged lines with their exact reasons, from the latest
+  // coverage check — so the export page shows WHICH lines and WHAT is
+  // wrong with them instead of only "4 remaining".
+  const remainingLines = useMemo(() => {
+    const flagList =
+      (coverage as unknown as { flags?: Array<{ segment_id: number; kind: string; reason?: string }> } | null)?.flags ?? [];
+    if (!flagList.length) return [];
+    const segmentsList = (payload?.segments ?? []) as Array<{ id: number; idx?: number }>;
+    const byId = new Map(segmentsList.map((s) => [s.id, s]));
+    const grouped = new Map<number, { kinds: string[]; reason: string }>();
+    for (const flag of flagList) {
+      if (!TRANSLATION_FLAG_KINDS.has(flag.kind)) continue;
+      const entry = grouped.get(flag.segment_id) ?? { kinds: [], reason: "" };
+      if (!entry.kinds.includes(flag.kind)) entry.kinds.push(flag.kind);
+      if (!entry.reason && flag.reason) entry.reason = flag.reason;
+      grouped.set(flag.segment_id, entry);
+    }
+    return [...grouped.entries()]
+      .map(([segmentId, entry]) => ({
+        segmentId,
+        idx: byId.get(segmentId)?.idx ?? 0,
+        kinds: entry.kinds,
+        reason: entry.reason,
+      }))
+      .sort((a, b) => a.idx - b.idx);
+  }, [coverage, payload]);
 
   useEffect(() => {
     let alive = true;
@@ -115,7 +216,7 @@ export default function ExportPage() {
         if (healthData && !healthData.ffmpeg) setFormat("bundle");
       })
       .catch((err) => {
-        if (alive) toast("error", err instanceof Error ? err.message : "រកមិនឃើញគម្រោង");
+        if (alive) toast("error", serverErrorText(err, "រកមិនឃើញគម្រោង"));
       })
       .finally(() => alive && setLoading(false));
 
@@ -220,7 +321,7 @@ export default function ExportPage() {
         toast("success", "អត្ថបទបានឆ្លងកាត់ការត្រួតពិនិត្យរួចរាល់", "អាចនាំចេញបាន");
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "ពិនិត្យការត្រៀមនាំចេញមិនបានសម្រេច");
+      toast("error", serverErrorText(err, "ពិនិត្យការត្រៀមនាំចេញមិនបានសម្រេច"));
     } finally {
       setCheckingReady(false);
     }
@@ -231,6 +332,10 @@ export default function ExportPage() {
     setRepairingIssues(true);
     try {
       const result = await api.repairTranslationIssues(id);
+      // Per-line results (fixed / passed / still needs a human with the
+      // reason) — read defensively because lib/types does not declare it yet.
+      const details = (result as unknown as { details?: RepairDetails }).details;
+      if (details) setRepairResult(details);
       const [current, latest] = await Promise.all([
         api.coverage(id),
         api.getProject(id),
@@ -257,10 +362,14 @@ export default function ExportPage() {
           "នៅមានប្រយោគត្រូវពិនិត្យ"
         );
       }
+      const reprocessError = (result as { reprocess_error?: string }).reprocess_error;
+      if (reprocessError) {
+        toast("info", reprocessError, "ត្រូវការ Resume");
+      }
     } catch (err) {
       toast(
         "error",
-        err instanceof Error ? err.message : "ការជួសជុលប្រយោគមិនបានសម្រេច"
+        serverErrorText(err, "ការជួសជុលប្រយោគមិនបានសម្រេច")
       );
     } finally {
       setRepairingIssues(false);
@@ -273,9 +382,16 @@ export default function ExportPage() {
     setExporting(true);
     setExportPhase("កំពុងរៀបចំការនាំចេញ");
     setResult(null);
+    setAutofixReport(null);
     try {
       const options = {
         format,
+        auto_fix: autoFix,
+        // Export even when flagged translation lines remain (the coverage
+        // gate otherwise blocks the export forever for lines the AI
+        // reviewed and left for manual review). Only sent when the user
+        // ticks the "នាំចេញទោះបីជាមានសញ្ញា" toggle below.
+        override_coverage: exportAnyway,
         burn_subtitles: burn,
         chinese_subtitles: chinese,
         quality,
@@ -341,17 +457,24 @@ export default function ExportPage() {
         }
         failures = 0;
         if (job.phase) setExportPhase(job.phase);
+        // The job carries the live auto-fix report (problems found, what
+        // was fixed, what still needs the user). The field is read
+        // defensively because lib/types does not declare it yet.
+        const jobAutofix = (job as unknown as { autofix?: AutofixReport | null }).autofix;
+        if (jobAutofix) setAutofixReport(jobAutofix);
         if (job.status === "failed") throw new Error(job.error || "ការនាំចេញមិនបានសម្រេច");
         if (job.status === "done") {
           if (!job.result) throw new Error("ការនាំចេញបញ្ចប់ដោយគ្មានឯកសារលទ្ធផល");
           data = job.result;
+          const doneAutofix = (data as unknown as { autofix?: AutofixReport | null }).autofix;
+          if (doneAutofix) setAutofixReport(doneAutofix);
         }
       }
       setResult(data);
       if (data.warning) toast("info", data.warning, "នាំចេញបានជោគជ័យ");
       else toast("success", "បានបង្កើតឯកសារនាំចេញ", "ជោគជ័យ");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "នាំចេញមិនបានសម្រេច");
+      toast("error", serverErrorText(err, "នាំចេញមិនបានសម្រេច"));
     } finally {
       setExporting(false);
       setExportPhase("");
@@ -428,8 +551,13 @@ export default function ExportPage() {
             </Link>
             <button
               onClick={runExport}
-              disabled={exporting || missingAudioCount > 0 || incomplete}
-              className="btn btn-primary btn-sm min-w-[138px]"
+              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete))}
+              title={
+                !autoFix && (missingAudioCount > 0 || incomplete)
+                  ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
+                  : ""
+              }
+              className="btn btn-primary btn-sm"
             >
               {exporting ? (
                 <Loader2 size={14} className="animate-spin" />
@@ -446,7 +574,9 @@ export default function ExportPage() {
         <div className="mb-5 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] px-4 py-3 text-[12px] text-amber-100/80">
           <TriangleAlert size={14} />
           <span className="font-khmer">
-            ខ្វះសំឡេងខ្មែរសម្រាប់ {missingAudioCount} ប្រយោគ។ សូមបង្កើតសំឡេងឡើងវិញ មុននាំចេញ។
+            {autoFix
+              ? `ខ្វះសំឡេងខ្មែរសម្រាប់ ${missingAudioCount} ប្រយោគ។ ជួសជុលស្វ័យប្រវត្តិនឹងបង្កើតសំឡេងទាំងនោះពេលអ្នកចុចនាំចេញ។`
+              : `ខ្វះសំឡេងខ្មែរសម្រាប់ ${missingAudioCount} ប្រយោគ។ សូមបង្កើតសំឡេងឡើងវិញ មុននាំចេញ។`}
           </span>
           <Link
             href={`/projects/${id}/editor`}
@@ -569,6 +699,29 @@ export default function ExportPage() {
             <div className="mt-5 space-y-2">
               {[
                 {
+                  id: "autofix",
+                  checked: autoFix,
+                  set: setAutoFix,
+                  icon: Sparkles,
+                  title: "ជួសជុលស្វ័យប្រវត្តិមុននាំចេញ",
+                  desc: "AI នឹងបង្កើតសំឡេងដែលខ្វះ និងកែប្រយោគដែលមានបញ្ហា មុនពេលនាំចេញ។ បើជួសជុលមិនបាន នឹងប្រាប់អ្នកឱ្យច្បាស់។",
+                },
+                {
+                  id: "anyway",
+                  // Only shown while flagged lines remain: it lets the user
+                  // export even though the coverage gate is not 100% — the
+                  // flagged lines export as they are. Without this toggle
+                  // the export failed on the coverage gate on every click,
+                  // and auto-fix could never clear it (the lines are left
+                  // for manual review by design).
+                  hidden: !incomplete,
+                  checked: exportAnyway,
+                  set: setExportAnyway,
+                  icon: ShieldCheck,
+                  title: "នាំចេញទោះបីជាមានសញ្ញា",
+                  desc: "នាំចេញទោះបីនៅមានប្រយោគដែលមានសញ្ញាបញ្ហាបកប្រែ ដែល AI បានពិនិត្យហើយ។ ប្រយោគទាំងនោះនឹងនៅដដែល។",
+                },
+                {
                   id: "chinese",
                   checked: chinese,
                   set: setChinese,
@@ -592,7 +745,9 @@ export default function ExportPage() {
                   title: "ដុត subtitle ចូលវីដេអូ",
                   desc: "MP4 ប៉ុណ្ណោះ — បិទដើម្បីនាំចេញបានលឿន; SRT/VTT នៅក្នុង ZIP",
                 },
-              ].map((option) => {
+              ]
+                .filter((option) => !(option as { hidden?: boolean }).hidden)
+                .map((option) => {
                 const Icon = option.icon;
                 return (
                   <button
@@ -814,7 +969,12 @@ export default function ExportPage() {
 
             <button
               onClick={runExport}
-              disabled={exporting || missingAudioCount > 0 || incomplete}
+              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete))}
+              title={
+                !autoFix && (missingAudioCount > 0 || incomplete)
+                  ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
+                  : ""
+              }
               className="btn btn-primary mt-5 w-full"
             >
               {exporting ? (
@@ -837,6 +997,85 @@ export default function ExportPage() {
                 <p className="mt-2 font-khmer text-[11px] text-white/45">{exportPhase}</p>
               </div>
             )}
+            {autofixReport &&
+              (autofixReport.problems.length > 0 ||
+                autofixReport.fixed.length > 0 ||
+                autofixReport.still_missing.length > 0 ||
+                Boolean(autofixReport.audio?.error)) && (
+                <div className="mt-3 space-y-2 rounded-xl border border-white/[0.06] bg-black/20 p-3.5">
+                  <div className="flex items-center gap-2">
+                    <Sparkles size={13} className="text-cyan-300" />
+                    <span className="font-khmer text-[12.5px] font-medium text-white/75">
+                      ជួសជុលស្វ័យប្រវត្តិ
+                    </span>
+                    {autofixReport.attempts ? (
+                      <span className="ml-auto text-[11px] tabular-nums text-white/35">
+                        ព្យាយាម {autofixReport.attempts}/2
+                      </span>
+                    ) : null}
+                  </div>
+                  {autofixReport.problems.length > 0 && (
+                    <div>
+                      <div className="font-khmer text-[11.5px] text-white/40">រកឃើញបញ្ហា៖</div>
+                      <ul className="mt-1 space-y-0.5">
+                        {autofixReport.problems.map((item) => (
+                          <li key={item} className="font-khmer text-[12px] leading-relaxed text-white/60">
+                            • {item}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {autofixReport.fixed.length > 0 && (
+                    <div>
+                      <div className="font-khmer text-[11.5px] text-emerald-300/80">បានជួសជុល៖</div>
+                      <ul className="mt-1 space-y-0.5">
+                        {autofixReport.fixed.map((item) => (
+                          <li
+                            key={item}
+                            className="flex items-start gap-1.5 font-khmer text-[12px] leading-relaxed text-emerald-200/80"
+                          >
+                            <Check size={12} className="mt-0.5 shrink-0" /> {item}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {autofixReport.still_missing.length > 0 && (
+                    <div className="rounded-lg border border-amber-400/20 bg-amber-400/[0.05] px-2.5 py-2">
+                      <div className="font-khmer text-[11.5px] text-amber-300/90">នៅត្រូវការអ្នក៖</div>
+                      <ul className="mt-1 space-y-0.5">
+                        {autofixReport.still_missing.map((item) => (
+                          <li
+                            key={item}
+                            className="flex items-start gap-1.5 font-khmer text-[12px] leading-relaxed text-amber-100/75"
+                          >
+                            <TriangleAlert size={12} className="mt-0.5 shrink-0" /> {item}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {autofixReport.audio?.error && (
+                    <div className="rounded-lg border border-rose-400/25 bg-rose-400/[0.07] px-2.5 py-2">
+                      <div className="font-khmer text-[11.5px] text-rose-300/90">
+                        ហេតុផលដែលសំឡេងមិនទាន់បានបង្កើត៖
+                      </div>
+                      <p className="mt-1 font-khmer text-[12px] leading-relaxed text-rose-100/80">
+                        {autofixReport.audio.error}
+                      </p>
+                      {autofixReport.audio.failures &&
+                        Object.keys(autofixReport.audio.failures).length > 0 && (
+                          <p className="mt-1 text-[11px] tabular-nums text-rose-200/50">
+                            {Object.entries(autofixReport.audio.failures)
+                              .map(([kind, count]) => `${kind}: ${count}`)
+                              .join(" · ")}
+                          </p>
+                        )}
+                    </div>
+                  )}
+                </div>
+              )}
           </div>
 
           <div className="panel p-5">
@@ -932,6 +1171,75 @@ export default function ExportPage() {
                       <span className="font-khmer">ពិនិត្យ {coverage.translation_issues} ប្រយោគដោយដៃ</span>
                     </Link>
                   </div>
+                </div>
+              )}
+              {repairResult && (
+                <div className="mt-3 space-y-2 border-t border-white/[0.06] pt-3">
+                  {repairResult.fixed && repairResult.fixed.length > 0 && (
+                    <div className="flex items-start gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2.5">
+                      <Check size={13} className="mt-0.5 shrink-0 text-emerald-300" />
+                      <p className="font-khmer text-[12.5px] leading-relaxed text-emerald-100/80">
+                        AI បានកែ {repairResult.fixed.length} ប្រយោគ៖{" "}
+                        {repairResult.fixed.map((item) => `#${item.idx + 1}`).join(", ")}
+                      </p>
+                    </div>
+                  )}
+                  {repairResult.passed && repairResult.passed.length > 0 && (
+                    <div className="flex items-start gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+                      <Check size={13} className="mt-0.5 shrink-0 text-white/50" />
+                      <p className="font-khmer text-[12.5px] leading-relaxed text-white/70">
+                        AI បានបញ្ជាក់ {repairResult.passed.length} ប្រយោគ៖{" "}
+                        {repairResult.passed.map((idx) => `#${idx + 1}`).join(", ")}
+                      </p>
+                    </div>
+                  )}
+                  {repairResult.needs_human && repairResult.needs_human.length > 0 && (
+                    <div className="rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2.5">
+                      <p className="font-khmer text-[12.5px] font-medium leading-relaxed text-amber-200">
+                        នៅសល់ {repairResult.needs_human.length} ប្រយោគត្រូវអ្នកពិនិត្យដោយដៃ — AI បានពិនិត្យ 2 ដងហើយតែមិនអាចកែបាន៖
+                      </p>
+                      <ul className="mt-2 space-y-1.5">
+                        {repairResult.needs_human.map((item) => (
+                          <li key={item.segment_id ?? item.idx} className="font-khmer text-[12.5px] leading-relaxed text-amber-100/75">
+                            #{item.idx + 1}
+                            {item.kinds && item.kinds.length > 0 && (
+                              <> ({item.kinds.map((k) => FLAG_KIND_LABELS[k] ?? k).join(", ")})</>
+                            )}
+                            {item.reason ? <> — {item.reason}</> : null}
+                          </li>
+                        ))}
+                      </ul>
+                      <Link href={`/projects/${id}/editor?issues=1`} className="btn btn-soft btn-sm mt-2">
+                        <TriangleAlert size={13} />
+                        <span className="font-khmer">បើកប្រយោគទាំងនេះក្នុង Editor</span>
+                      </Link>
+                    </div>
+                  )}
+                  {repairResult.skipped ? (
+                    <p className="font-khmer text-[12px] leading-relaxed text-white/40">
+                      {repairResult.skipped} ប្រយោគបានពិនិត្យរួចហើយកាលពីមុន — AI មិនសួរម្តងទៀតទេ រហូតដល់អ្នកកែអត្ថបទរបស់វា។
+                    </p>
+                  ) : null}
+                </div>
+              )}
+              {remainingLines.length > 0 && (
+                <div className="mt-3 space-y-1.5 border-t border-white/[0.06] pt-3">
+                  <p className="font-khmer text-[12.5px] font-medium text-white/60">
+                    ប្រយោគដែលនៅសល់ ({remainingLines.length})៖
+                  </p>
+                  <ul className="space-y-1.5">
+                    {remainingLines.slice(0, 6).map((line) => (
+                      <li key={line.segmentId} className="font-khmer text-[12.5px] leading-relaxed text-white/70">
+                        #{line.idx + 1} ({line.kinds.map((k) => FLAG_KIND_LABELS[k] ?? k).join(", ")})
+                        {line.reason ? <> — {line.reason}</> : null}
+                      </li>
+                    ))}
+                  </ul>
+                  {remainingLines.length > 6 && (
+                    <p className="font-khmer text-[12px] text-white/40">
+                      និង {remainingLines.length - 6} ប្រយោគទៀត
+                    </p>
+                  )}
                 </div>
               )}
           </div>

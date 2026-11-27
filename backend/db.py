@@ -1,4 +1,4 @@
-"""SQLite persistence layer for KhmerDub.
+"""SQLite persistence layer for CamDub Studio.
 
 Every call opens a short lived connection so the module is safe to use from
 FastAPI request handlers and background pipeline tasks alike.
@@ -141,6 +141,25 @@ CREATE TABLE IF NOT EXISTS segment_flags (
     kind TEXT NOT NULL,
     reason TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS flag_exemptions (
+    project_id TEXT NOT NULL,
+    segment_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, segment_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS repair_review (
+    project_id TEXT NOT NULL,
+    segment_id INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_verdict TEXT,
+    last_reason TEXT,
+    needs_human INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, segment_id)
 );
 
 CREATE TABLE IF NOT EXISTS job_state (
@@ -731,3 +750,138 @@ def clear_segment_flags_by_kind(segment_id: int, kinds: list[str] | set[str]) ->
             f"DELETE FROM segment_flags WHERE segment_id = ? AND kind IN ({placeholders})",
             [segment_id, *values],
         )
+
+def add_flag_exemptions(
+    project_id: str, segment_ids: Iterable[int], kinds: Iterable[str]
+) -> int:
+    """Remember that flag kinds were reviewed and accepted for segments.
+
+    Used by the AI repair "pass" verdict: a later deterministic refresh
+    (e.g. the one export runs before its coverage gate) must not re-add
+    the same flag for the same line, or a repaired line stays blocked
+    forever. Exemptions are cleared when the line's text changes
+    (see clear_flag_exemptions), so a fresh check runs on new text.
+    """
+    ids = sorted({int(sid) for sid in segment_ids})
+    kinds_sorted = sorted({str(kind) for kind in kinds})
+    if not ids or not kinds_sorted:
+        return 0
+    ts = now()
+    with connect() as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO flag_exemptions "
+            "(project_id, segment_id, kind, created_at) VALUES (?, ?, ?, ?)",
+            [
+                (project_id, sid, kind, ts)
+                for sid in ids
+                for kind in kinds_sorted
+            ],
+        )
+    return len(ids) * len(kinds_sorted)
+
+
+def get_flag_exemptions(project_id: str) -> dict[int, set[str]]:
+    """Accepted flag kinds per segment id for one project."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT segment_id, kind FROM flag_exemptions WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+    exemptions: dict[int, set[str]] = {}
+    for row in rows:
+        exemptions.setdefault(int(row["segment_id"]), set()).add(str(row["kind"]))
+    return exemptions
+
+
+def clear_flag_exemptions(
+    segment_id: int | None = None, project_id: str | None = None
+) -> None:
+    """Drop exemptions for one segment (its text changed) or a whole project."""
+    if segment_id is None and project_id is None:
+        return
+    with connect() as conn:
+        if segment_id is not None:
+            conn.execute(
+                "DELETE FROM flag_exemptions WHERE segment_id = ?", (segment_id,)
+            )
+        else:
+            conn.execute(
+                "DELETE FROM flag_exemptions WHERE project_id = ?", (project_id,)
+            )
+
+
+def get_repair_review(project_id: str) -> dict[int, dict[str, Any]]:
+    """Per-line AI-repair memory for one project.
+
+    Remembers how many times the AI already looked at a flagged line, what
+    it decided, and whether the line was declared "needs a human". Without
+    this, every repair click re-asks the AI the same question about the
+    same lines and gets the same answer — the "4 lines left forever" loop.
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT segment_id, attempts, last_verdict, last_reason, needs_human "
+            "FROM repair_review WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+    return {
+        int(row["segment_id"]): {
+            "attempts": int(row["attempts"]),
+            "last_verdict": row["last_verdict"],
+            "last_reason": row["last_reason"],
+            "needs_human": bool(row["needs_human"]),
+        }
+        for row in rows
+    }
+
+
+def record_repair_review(
+    project_id: str,
+    segment_id: int,
+    *,
+    attempts: int,
+    verdict: str | None = None,
+    reason: str | None = None,
+    needs_human: bool = False,
+) -> None:
+    """Upsert one line's repair memory (attempts only ever grow here)."""
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO repair_review "
+            "(project_id, segment_id, attempts, last_verdict, last_reason, needs_human, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(project_id, segment_id) DO UPDATE SET "
+            "attempts=excluded.attempts, last_verdict=excluded.last_verdict, "
+            "last_reason=excluded.last_reason, needs_human=excluded.needs_human, "
+            "updated_at=excluded.updated_at",
+            (
+                project_id,
+                int(segment_id),
+                int(attempts),
+                verdict,
+                reason,
+                1 if needs_human else 0,
+                now(),
+            ),
+        )
+
+
+def clear_repair_review(
+    segment_id: int | None = None, project_id: str | None = None
+) -> None:
+    """Drop repair memory for one segment (its text changed) or a project.
+
+    A changed line gets a fresh check: the AI may fix the new text even
+    though the old text needed a human.
+    """
+    if segment_id is None and project_id is None:
+        return
+    with connect() as conn:
+        if segment_id is not None:
+            conn.execute(
+                "DELETE FROM repair_review WHERE segment_id = ?", (segment_id,)
+            )
+        else:
+            conn.execute(
+                "DELETE FROM repair_review WHERE project_id = ?", (project_id,)
+            )

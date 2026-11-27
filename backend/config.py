@@ -1,4 +1,4 @@
-"""Runtime configuration for KhmerDub.
+"""Runtime configuration for CamDub Studio.
 
 Demo content is only ever enabled explicitly with ``DEMO=1``. Production code
 paths must fail loudly (with a Khmer message) when a required tool/model is
@@ -81,6 +81,21 @@ TTS_CONCURRENCY = max(1, min(16, int(os.getenv("TTS_CONCURRENCY", "8"))))
 # Completed TTS segments are checkpointed to SQLite in batches of this size
 # (flushed early on quota/cancel/stage end) instead of one write per segment.
 TTS_DB_BATCH_SIZE = max(1, int(os.getenv("TTS_DB_BATCH_SIZE", "8")))
+# Per-segment deadline (seconds) for one TTS segment in pipeline/tts.py:
+# covers Edge retries + local normalisation. Was a hardcoded 120s; on a
+# slow connection the 20s per-call Edge timeout (below) already ate most
+# of it, so segments failed before a retry could succeed.
+TTS_SEGMENT_TIMEOUT_SECONDS = max(60, int(os.getenv("TTS_SEGMENT_TIMEOUT_SECONDS", "300")))
+# Per-call deadline (seconds) for a single Edge TTS network call in
+# providers/tts_edge.py. Was a hardcoded 20s — far too short on a slow
+# connection, so every segment burned its 120s budget on 4-5 futile
+# 20s attempts. 60s gives a slow call time to finish; the per-segment
+# deadline above still caps the whole segment.
+TTS_EDGE_CALL_TIMEOUT_SECONDS = max(20, int(os.getenv("TTS_EDGE_CALL_TIMEOUT_SECONDS", "60")))
+# Timeouts in one TTS run before the effective Edge concurrency is halved
+# (see pipeline/tts.py _AdaptiveGate). Halving repeats as timeouts keep
+# coming, down to 1 parallel call.
+TTS_TIMEOUTS_BEFORE_SLOWDOWN = max(1, int(os.getenv("TTS_TIMEOUTS_BEFORE_SLOWDOWN", "5")))
 
 # Timing-stage ffprobe concurrency (one probe per unmeasured clip).
 TIMING_CONCURRENCY = max(1, min(16, int(os.getenv("TIMING_CONCURRENCY", "8"))))
@@ -98,6 +113,10 @@ RENDER_HWACCEL = os.getenv("RENDER_HWACCEL", "auto").strip().lower() or "auto"
 # Per-stage soft timeout (seconds) for the jobs.py watchdog: only logs a
 # warning while a stage is still running past this age, never kills it.
 STAGE_SOFT_TIMEOUT_SECONDS = max(60, int(os.getenv("STAGE_SOFT_TIMEOUT_SECONDS", "1800")))
+# YouTube download watchdog for Ingest: a URL download that makes no
+# progress for this long is failed with a clear Khmer error instead of
+# sitting at 2% forever (yt-dlp bot-check / throttling). Env-overridable.
+DOWNLOAD_TIMEOUT_SECONDS = max(60, int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "1800")))
 
 # Back-translation verification via the configured LLM.
 VERIFY_LLM = os.getenv("VERIFY_LLM", "1").strip() in {"1", "true", "yes", "on"}

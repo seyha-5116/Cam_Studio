@@ -14,7 +14,7 @@ from db import (
     get_settings,
     update_segment,
 )
-from pipeline.base import Reporter, style_text
+from pipeline.base import Reporter, clean_foreign_script, style_text
 from providers import llm
 
 KHMER_RE = re.compile(r"[\u1780-\u17ff]")
@@ -58,7 +58,7 @@ def _parse(reply: str | None, batch: list[dict]) -> dict[int, str] | None:
         value = raw.get(str(seg["idx"])) or raw.get(seg["idx"])
         if not isinstance(value, str):
             return None
-        text = value.strip().strip('"“”')
+        text = clean_foreign_script(value.strip().strip('"“”'))
         if not text or not KHMER_RE.search(text) or FOREIGN_SCRIPT_RE.search(text):
             return None
         result[seg["idx"]] = text
@@ -232,6 +232,7 @@ async def run(project: dict, report: Reporter) -> None:
                     text = style_text(original, style)
                 if text is None:
                     text = original
+                text = clean_foreign_script(text)
                 fields = {"text_km_final": text, "refined": 1}
                 if text != (seg.get("text_km_final") or ""):
                     fields.update(tts_path=None, tts_duration=None, tts_status="pending")

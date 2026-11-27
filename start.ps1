@@ -22,6 +22,28 @@ function Get-TcpListenerPid([int] $port) {
     return $null
 }
 
+function Test-BackendProcessStale([int] $processId) {
+    # Uvicorn imports the pipeline once at startup. A healthy /api/meta
+    # response does not mean it has loaded newer Python files, so the old
+    # process could keep the previous STT implementation in memory and
+    # repeatedly fail on transcribe_window after a source update.
+    try {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -ErrorAction Stop
+        if (-not $process -or $process.CommandLine -notmatch '(?i)uvicorn\s+main:app') {
+            return $false
+        }
+        $started = (Get-Process -Id $processId -ErrorAction Stop).StartTime
+        $latestSource = Get-ChildItem -LiteralPath $backend -Filter '*.py' -File -Recurse |
+            Measure-Object -Property LastWriteTime -Maximum |
+            Select-Object -ExpandProperty Maximum
+        return $latestSource -and $latestSource -gt $started.AddSeconds(1)
+    } catch {
+        # If Windows cannot inspect the listener, retain the existing safe
+        # behavior and do not stop a process we cannot positively identify.
+        return $false
+    }
+}
+
 function Test-FrontendAssets {
     try {
         $page = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:3000/projects" -TimeoutSec 5
@@ -66,7 +88,7 @@ if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
 
 $buildId = Join-Path $frontend ".next\BUILD_ID"
 if (-not (Test-Path $buildId)) {
-    Write-Host "Building KhmerDub for the first run..."
+    Write-Host "Building CamDub Studio for the first run..."
     Push-Location $frontend
     try {
         & $node.Source (Join-Path $frontend "node_modules\next\dist\bin\next") build
@@ -80,6 +102,15 @@ $backendLog = Join-Path $logs "backend.log"
 $frontendLog = Join-Path $logs "frontend.log"
 $backendErrorLog = Join-Path $logs "backend-error.log"
 $frontendErrorLog = Join-Path $logs "frontend-error.log"
+$backendPid = Get-TcpListenerPid 8000
+if ($backendPid -and (Test-BackendProcessStale $backendPid)) {
+    Write-Host "Backend code changed since the API started. Restarting it to load the current pipeline..." -ForegroundColor Yellow
+    Stop-Process -Id $backendPid -Force -ErrorAction Stop
+    $stopDeadline = (Get-Date).AddSeconds(10)
+    while ((Get-TcpListenerPid 8000) -and (Get-Date) -lt $stopDeadline) {
+        Start-Sleep -Milliseconds 200
+    }
+}
 if (-not (Test-HttpEndpoint "http://127.0.0.1:8000/api/meta")) {
     $proc = Start-Process -FilePath $python -ArgumentList @("-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000") -WorkingDirectory $backend -WindowStyle Hidden -RedirectStandardOutput $backendLog -RedirectStandardError $backendErrorLog -PassThru
 }
@@ -106,7 +137,7 @@ do {
 } while ((Get-Date) -lt $deadline)
 
 if (-not $apiReady -or -not $webReady) {
-    Write-Host "KhmerDub did not become ready. Check the logs in $logs" -ForegroundColor Red
+    Write-Host "CamDub Studio did not become ready. Check the logs in $logs" -ForegroundColor Red
     if (-not $apiReady) {
         if (Test-Path $backendLog) { Get-Content $backendLog -Tail 20 }
         if (Test-Path $backendErrorLog) { Get-Content $backendErrorLog -Tail 20 }
@@ -127,7 +158,7 @@ if (-not $youtubeNetworkReady) {
     Write-Host "Online services may be unavailable because this runtime cannot reach the internet (Gemini/Claude AI, YouTube/TikTok URL imports, and Edge TTS). Your saved API key is not deleted. Run start.cmd from normal Windows outside a restricted Codex sandbox, then use Settings > Test connection." -ForegroundColor Yellow
 }
 
-Write-Host "KhmerDub is ready: http://127.0.0.1:3000" -ForegroundColor Green
+Write-Host "CamDub Studio is ready: http://127.0.0.1:3000" -ForegroundColor Green
 Write-Host "Logs: $logs"
 try { Start-Process "http://127.0.0.1:3000" } catch {
     Write-Host "Open http://127.0.0.1:3000 in your browser."

@@ -32,8 +32,8 @@ const config: Config = {
         },
       },
       fontFamily: {
-        sans: ["Poppins", "Kantumruy Pro", "Noto Sans Khmer", "system-ui", "sans-serif"],
-        khmer: ["Kantumruy Pro", "Noto Sans Khmer", "sans-serif"],
+        sans: ["var(--font-sans)"],
+        khmer: ["var(--font-khmer)"],
       },
       boxShadow: {
         glow: "0 0 0 1px rgba(52,211,153,0.18), 0 20px 60px -20px rgba(16,185,129,0.45)",

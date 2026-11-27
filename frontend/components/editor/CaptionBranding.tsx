@@ -113,17 +113,23 @@ export function CaptionBranding({
   };
 
   return (
-    <section className="panel mb-4 p-4 sm:p-5">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="grid h-9 w-9 place-items-center rounded-xl border border-cyan-300/20 bg-cyan-300/[0.07] text-cyan-200"><Type size={16} /></div>
+    <section className="panel mb-4 p-4">
+      {/* Header stacks vertically: the old flex-wrap row squeezed the title
+          into a ~90px column next to the icon and the autosave chip. */}
+      <div className="flex items-start gap-2.5">
+        <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-cyan-300/20 bg-cyan-300/[0.07] text-cyan-200"><Type size={16} /></div>
         <div className="min-w-0 flex-1">
-          <h2 className="font-khmer text-sm font-semibold text-white/85">រចនាអក្សររត់ និងស្លាកអ្នកបង្កើត</h2>
-          <p className="mt-0.5 text-xs text-white/60">កែអត្ថបទខ្មែរតាមសំឡេងនិយាយ ហើយមើលលទ្ធផលផ្ទាល់ក្នុងវីដេអូ។</p>
+          <h2 className="font-khmer text-sm font-semibold leading-snug text-white/85">រចនាអក្សររត់ និងស្លាកអ្នកបង្កើត</h2>
+          <p className="mt-0.5 text-xs leading-relaxed text-white/60">កែអត្ថបទខ្មែរតាមសំឡេងនិយាយ ហើយមើលលទ្ធផលផ្ទាល់ក្នុងវីដេអូ។</p>
         </div>
-        <span className="chip chip-jade text-xs">រក្សាទុកស្វ័យប្រវត្តិ</span>
       </div>
+      <span className="chip chip-jade mt-2.5 inline-flex text-xs">រក្សាទុកស្វ័យប្រវត្តិ</span>
 
-      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Single-column stack: the old sm:2-col / lg:4-col grid used VIEWPORT
+          breakpoints inside a ~300px sidebar, so at a 1920px window each
+          control was crushed into a ~60px column (slider, colour and
+          position clipped). One full-width control per row can never clip. */}
+      <div className="mt-4 grid gap-3">
         <label className="space-y-1.5">
           <span className="text-xs text-white/60">ពុម្ពអក្សរខ្មែរ</span>
           <select className="select text-sm" value={design.captionFont} onChange={(e) => onChange({ captionFont: e.target.value })}>
@@ -149,18 +155,26 @@ export function CaptionBranding({
         </label>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-white/[0.06] pt-4">
-        <label onDragOver={(event) => { event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const file = event.dataTransfer.files[0]; if (file) void processLogo(file); }} className="flex min-h-9 cursor-pointer items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-xs text-white/70 transition hover:border-white/20">
-          <ImagePlus size={14} className="text-emerald-300" />
-          {design.logoData ? "ប្តូររូប Logo" : "បន្ថែមរូប Logo"}
-          <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className="sr-only" onChange={chooseLogo} />
-        </label>
-        {design.logoData ? <img src={design.logoData} alt="Logo preview" className="h-8 w-8 rounded-full border border-white/15 object-cover" /> : null}
-        <textarea rows={2} className="input min-h-[42px] min-w-[180px] flex-1 resize-y py-2 text-sm" value={design.credit} onChange={(e) => updateCredit(e.target.value)} placeholder="ឈ្មោះអ្នកបង្កើត / Creator credit" maxLength={120} />
-        <button type="button" onClick={showCreditOverlay} aria-pressed={design.showLogo} className={cn("min-h-9 rounded-xl border px-3 py-2 text-xs transition", design.showLogo ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-200" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo បង្ហាញ</button>
-        <button type="button" onClick={hideCreditOverlay} aria-pressed={!design.showLogo} className={cn("min-h-9 rounded-xl border px-3 py-2 text-xs transition", !design.showLogo ? "border-rose-300/25 bg-rose-300/[0.06] text-rose-200/70" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo លាក់</button>
+      {/* Logo + credit — clean vertical stack: upload row, full-width
+          credit text, then full-width show/hide buttons. The old flex-wrap
+          row squeezed the textarea (min-w 180px) and the two toggle buttons
+          into the same ~250px line, clipping the second button. */}
+      <div className="mt-4 space-y-3 border-t border-white/[0.06] pt-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <label onDragOver={(event) => { event.preventDefault(); }} onDrop={(event) => { event.preventDefault(); const file = event.dataTransfer.files[0]; if (file) void processLogo(file); }} className="flex min-h-9 cursor-pointer items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.025] px-3 py-2 text-xs text-white/70 transition hover:border-white/20">
+            <ImagePlus size={14} className="text-emerald-300" />
+            {design.logoData ? "ប្តូររូប Logo" : "បន្ថែមរូប Logo"}
+            <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className="sr-only" onChange={chooseLogo} />
+          </label>
+          {design.logoData ? <img src={design.logoData} alt="Logo preview" className="h-8 w-8 rounded-full border border-white/15 object-cover" /> : null}
+        </div>
+        <textarea rows={2} className="input min-h-[42px] w-full resize-y py-2 text-sm" value={design.credit} onChange={(e) => updateCredit(e.target.value)} placeholder="ឈ្មោះអ្នកបង្កើត / Creator credit" maxLength={120} />
+        <div className="grid gap-2">
+          <button type="button" onClick={showCreditOverlay} aria-pressed={design.showLogo} className={cn("min-h-9 w-full rounded-xl border px-3 py-2 text-xs transition", design.showLogo ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-200" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo បង្ហាញ</button>
+          <button type="button" onClick={hideCreditOverlay} aria-pressed={!design.showLogo} className={cn("min-h-9 w-full rounded-xl border px-3 py-2 text-xs transition", !design.showLogo ? "border-rose-300/25 bg-rose-300/[0.06] text-rose-200/70" : "border-white/10 text-white/60 hover:text-white/80")}>Credit/Logo លាក់</button>
+        </div>
         {(design.logoData || design.credit) ? <button type="button" onClick={() => onChange({ logoData: "", credit: "", showLogo: false })} className="min-h-9 text-xs text-white/60 hover:text-rose-300">លុប Credit / Logo</button> : null}
-        <span className="w-full text-xs text-white/60">រូបភាព PNG, JPG ឬ WebP · ទំហំអតិបរមា 1 MB</span>
+        <span className="block text-xs text-white/60">រូបភាព PNG, JPG ឬ WebP · ទំហំអតិបរមា 1 MB</span>
       </div>
 
       <CreditOverlayStudio projectId={projectId} design={design} onChange={onChange} onPreviewEffect={onPreviewEffect} />

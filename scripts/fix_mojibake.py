@@ -1,3 +1,4 @@
+# One-off utility: repaired mojibake in frontend text files and wrote .bak copies; needed only for the old corrupted source tree.
 import pathlib, re
 
 ROOT = pathlib.Path(r"D:\Cam_Studio\frontend")

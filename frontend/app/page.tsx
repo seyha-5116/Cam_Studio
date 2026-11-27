@@ -334,7 +334,7 @@ export default function HomePage() {
           <div className="studio-audio-orbit pointer-events-none absolute -right-16 -top-20 h-64 w-64 rounded-full" />
           <div className="relative flex items-start justify-between gap-3">
             <div>
-              <div className="text-[9px] font-semibold uppercase tracking-[0.18em] text-white/40">KhmerDub · Studio preview</div>
+              <div className="text-[9px] font-semibold uppercase tracking-[0.18em] text-white/40">CamDub Studio · Studio preview</div>
               <div className="mt-2 font-khmer text-[14px] font-medium text-white/85">ពីវីដេអូ ទៅជាសំឡេងខ្មែរ</div>
             </div>
             <span className="studio-audio-chip inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[9px] font-semibold uppercase tracking-[0.08em]">

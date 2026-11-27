@@ -3,7 +3,7 @@ import "./globals.css";
 import { Providers } from "@/components/Providers";
 
 export const metadata: Metadata = {
-  title: "KhmerDub — AI Khmer Dubbing Studio",
+  title: "CamDub Studio — AI Khmer Dubbing Studio",
   description:
     "បំប្លែងវីដេអូចិនទៅជាសំឡេងខ្មែរដោយ AI — បកប្រែ កែសម្រួល និងផ្គូផ្គងពេលវេលាយ៉ាងរលូន។",
   icons: {

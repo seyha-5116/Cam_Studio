@@ -46,14 +46,14 @@ export function SegmentList({
 
   return (
     <div className="panel">
-      <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
+      <div className="flex items-center justify-between gap-3 border-b border-white/[0.06] px-4 py-3.5">
         <div>
           <div className="font-khmer text-sm font-semibold text-white/80">បញ្ជីប្រយោគ</div>
           <div className="text-xs text-white/60">
             {segments.length} ប្រយោគ · កែអត្ថបទដោយស្វ័យប្រវត្តិ
           </div>
         </div>
-        <span className="chip text-xs">ខ្មែរ</span>
+        <span className="chip shrink-0 text-xs">ខ្មែរ</span>
       </div>
 
       <div className="divide-y divide-white/[0.05]">
@@ -67,7 +67,7 @@ export function SegmentList({
               key={segment.id}
               onClick={() => onSelect(segment.id)}
               className={cn(
-                "segment-row group relative cursor-pointer px-3 py-3.5 transition-colors sm:px-4",
+                "segment-row group relative cursor-pointer px-4 py-4 transition-colors",
                 segment.non_dialogue && "opacity-45",
                 selected ? "bg-emerald-400/[0.045]" : "hover:bg-white/[0.02]"
               )}
@@ -97,12 +97,12 @@ export function SegmentList({
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                     <select
                       value={segment.speaker_id || ""}
                       onClick={(event) => event.stopPropagation()}
                       onChange={(event) => onSpeakerChange(segment, event.target.value)}
-                      className="max-w-[150px] cursor-pointer rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-khmer text-xs text-white/65 outline-none transition hover:border-white/20"
+                      className="max-w-[150px] shrink-0 cursor-pointer rounded-full border border-white/10 bg-black/30 px-2.5 py-1 font-khmer text-xs text-white/65 outline-none transition hover:border-white/20"
                     >
                       <option value="" disabled>
                         តួអង្គ
@@ -113,7 +113,7 @@ export function SegmentList({
                         </option>
                       ))}
                     </select>
-                    <span className="text-xs tabular-nums text-white/60">
+                    <span className="whitespace-nowrap text-xs tabular-nums text-white/60">
                       {formatTime(segment.start, true)} – {formatTime(segment.end, true)}
                     </span>
                     {segment.refined ? (
@@ -144,11 +144,11 @@ export function SegmentList({
                     )}
                   </div>
 
-                  <div className="mt-1.5 line-clamp-1 text-xs text-white/60">
+                  <div className="mt-2 line-clamp-1 pr-1 text-xs text-white/60">
                     {segment.text_zh}
                   </div>
 
-                  <div className="mt-2" onClick={(event) => event.stopPropagation()}>
+                  <div className="mt-2.5" onClick={(event) => event.stopPropagation()}>
                     <AutoTextarea
                       value={segment.text_km_final || segment.text_km_draft}
                       onChange={(value) => onTextChange(segment.id, value)}
@@ -163,20 +163,20 @@ export function SegmentList({
                   </div>
 
                   <div
-                    className="mt-2 flex flex-wrap items-center gap-1.5"
+                    className="mt-2.5 flex flex-wrap items-center gap-2 pt-0.5"
                     onClick={(event) => event.stopPropagation()}
                   >
                     <AudioButton
                       src={segment.audio_url}
                       compact
-                      className="h-8 w-8 rounded-lg p-0"
+                      className="h-8 w-8 shrink-0 rounded-lg p-0"
                       onError={() => undefined}
                     />
                     <button
                       onClick={() => onRegen(segment)}
                       disabled={segment.locked}
                       title="បង្កើតសំឡេងឡើងវិញ"
-                      className="btn btn-ghost btn-sm gap-1.5 text-white/45 hover:text-emerald-300 disabled:opacity-30"
+                      className="btn btn-ghost btn-sm shrink-0 gap-1.5 text-white/45 hover:text-emerald-300 disabled:opacity-30"
                     >
                       <RefreshCw size={13} />
                       <span className="font-khmer">សំឡេង</span>
@@ -185,7 +185,7 @@ export function SegmentList({
                       onClick={() => onRefine(segment)}
                       disabled={segment.locked}
                       title="កែសម្រួលប្រយោគនេះ"
-                      className="btn btn-ghost btn-sm gap-1.5 text-white/45 hover:text-gold-400 disabled:opacity-30"
+                      className="btn btn-ghost btn-sm shrink-0 gap-1.5 text-white/45 hover:text-gold-400 disabled:opacity-30"
                     >
                       <Sparkles size={13} />
                       <span className="font-khmer">កែសម្រួល</span>
@@ -194,7 +194,7 @@ export function SegmentList({
                       onClick={() => onToggleLock(segment)}
                       title={segment.locked ? "ដោះសោ" : "ចាក់សោ"}
                       className={cn(
-                        "btn btn-ghost btn-sm gap-1.5",
+                        "btn btn-ghost btn-sm shrink-0 gap-1.5",
                         segment.locked ? "text-gold-400" : "text-white/40 hover:text-white/70"
                       )}
                     >

@@ -172,8 +172,18 @@ export function Timeline({
   const [playing, setPlaying] = useState(false);
   const [localPlayhead, setPlayhead] = useState(0);
   const [internalZoom, setInternalZoom] = useState(zoomProp ?? 1);
-  const [scrollStart, setScrollStart] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const [legendOpen, setLegendOpen] = useState(false);
+
+  // Close the speaker-legend popover on Escape.
+  useEffect(() => {
+    if (!legendOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setLegendOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [legendOpen]);
 
   const maxEnd = useMemo(
     () => (segments.length ? Math.max(...segments.map((seg) => seg.end)) : 0),
@@ -234,12 +244,22 @@ export function Timeline({
     pxPerSec > 0
       ? {
           left: seg.start * pxPerSec,
-          width: Math.max(2, (seg.end - seg.start) * pxPerSec),
+          // No minimum width: a 2px floor makes neighbouring micro-blocks
+          // overlap into a solid strip at dense zooms.
+          width: Math.max(0, (seg.end - seg.start) * pxPerSec),
         }
       : {
           left: `${(seg.start / total) * 100}%`,
-          width: `${Math.max(0.05, ((seg.end - seg.start) / total) * 100)}%`,
+          width: `${Math.max(0, ((seg.end - seg.start) / total) * 100)}%`,
         };
+
+  // Width of a segment block in real pixels (0 before the first measurement).
+  // Used to decide how much text a block may show — narrow blocks show
+  // colour only, so labels can never cram together or overflow.
+  const blockWidthPx = (seg: Segment): number => {
+    if (pxPerSec > 0) return (seg.end - seg.start) * pxPerSec;
+    return ((seg.end - seg.start) / total) * (viewportWidth || 900);
+  };
 
   const applyZoom = (z: number) => {
     const clamped = Math.max(
@@ -310,17 +330,31 @@ export function Timeline({
 
   const playhead = currentTime ?? localPlayhead;
   const playheadPercent = Math.max(0, Math.min(100, (playhead / total) * 100));
-  // Ticks span the visible window [scrollStart, scrollStart + total/zoom]
-  // and are positioned in the zoomed track's coordinate space: a tick at
-  // time t sits at t * pxPerSec px from the content's left edge (or
-  // (t / total) * 100% before the viewport is measured — same geometry).
+  // Ruler ticks: pick a "nice" time step so neighbouring labels stay at
+  // least 72px apart even after the first/last labels shift for edge
+  // alignment. 96px of tick spacing leaves that margin at every zoom.
+  // Ticks span the whole timeline; off-screen ones are clipped by the
+  // scroll viewport, and each carries its own tick mark.
+  const MIN_TICK_GAP_PX = 96;
+  const NICE_TICK_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+  const rulerStep = useMemo(() => {
+    if (pxPerSec <= 0) return 300;
+    const minStepSec = MIN_TICK_GAP_PX / pxPerSec;
+    return NICE_TICK_STEPS.find((step) => step >= minStepSec) ?? 3600;
+  }, [pxPerSec]);
   const ticks = useMemo(() => {
-    const visibleDuration = total / zoomValue;
-    const visibleEnd = Math.min(total, scrollStart + visibleDuration);
-    return Array.from({ length: 6 }, (_, i) =>
-      scrollStart + ((visibleEnd - scrollStart) / 5) * i
-    );
-  }, [scrollStart, total, zoomValue]);
+    const out: number[] = [];
+    for (let t = 0; t <= total; t += rulerStep) out.push(t);
+    if (out[out.length - 1] !== total) {
+      const last = out[out.length - 1];
+      // The end label uses right-alignment, so a short final interval can put
+      // it on top of the previous label. Drop that neighbour and keep the
+      // end label a full (≥72px) step away at every zoom level.
+      if (last !== undefined && (total - last) * pxPerSec < MIN_TICK_GAP_PX) out.pop();
+      out.push(total);
+    }
+    return out;
+  }, [total, rulerStep, pxPerSec]);
   // Downsample the waveform to at most ~400 bars (averaged buckets).
   const bars = useMemo(() => {
     const source = waveform.length ? waveform : [];
@@ -378,9 +412,10 @@ export function Timeline({
   };
 
   return (
-    <div className="panel flex h-full w-full flex-col overflow-hidden">
-      {/* Header row */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] px-3">
+    <div className="panel relative flex h-full w-full flex-col overflow-hidden">
+      {/* Header row — overflow-hidden so nothing inside it can ever spill
+          onto the ruler below (the old wrapping speaker legend did). */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-3 overflow-hidden border-b border-white/[0.06] px-3">
         <div className="flex min-w-0 items-center gap-2">
           <button
             onClick={toggle}
@@ -398,23 +433,37 @@ export function Timeline({
           <h2 className="shrink-0 font-khmer text-sm font-semibold tracking-wide text-white/80">
             Timeline
           </h2>
-          <span className="truncate text-xs tabular-nums text-white/60">
+          <span className="shrink-0 whitespace-nowrap text-xs tabular-nums text-white/60">
             {formatTime(playhead)} / {formatTime(displayDuration)}
           </span>
-          <span className="hidden text-xs text-white/60">
+          <span className="hidden text-xs text-white/60 xl:inline">
             {segments.length} ប្រយោគ
           </span>
-          <div className="hidden flex-wrap items-center gap-2 lg:flex">
-            {speakers.map((speaker) => (
-              <span key={speaker.id} className="flex items-center gap-1.5 text-xs text-white/60">
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ background: speaker.color, boxShadow: `0 0 6px ${speaker.color}80` }}
-                />
-                <span className="font-khmer">{speaker.label}</span>
+          {/* Speaker legend — one compact chip that opens a scrollable
+              popover. The old inline legend wrapped 44 speakers into two
+              rows inside this fixed 40px header, spilled over the ruler,
+              collided with the time labels and covered the playhead time. */}
+          {speakers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setLegendOpen((value) => !value)}
+              aria-expanded={legendOpen}
+              aria-label="បង្ហាញតួអង្គទាំងអស់"
+              title="តួអង្គទាំងអស់"
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-xs text-white/70 transition hover:border-white/20 hover:text-white"
+            >
+              <span className="flex -space-x-1" aria-hidden>
+                {speakers.slice(0, 3).map((speaker) => (
+                  <span
+                    key={speaker.id}
+                    className="h-2.5 w-2.5 rounded-full border border-black/40"
+                    style={{ background: speaker.color }}
+                  />
+                ))}
               </span>
-            ))}
-          </div>
+              <span className="font-khmer">{speakers.length} តួអង្គ</span>
+            </button>
+          )}
         </div>
         <div
           className="flex shrink-0 items-center gap-1 rounded-xl border border-white/[0.07] bg-black/20 p-1"
@@ -451,7 +500,7 @@ export function Timeline({
           >
             <ZoomIn size={13} />
           </button>
-          <span className="w-11 text-right text-xs tabular-nums text-white/60">
+          <span className="hidden w-11 text-right text-xs tabular-nums text-white/60 lg:block">
             {Math.round(zoomValue * 100)}%
           </span>
           <button
@@ -467,6 +516,40 @@ export function Timeline({
           </button>
         </div>
       </div>
+
+      {/* Speaker-legend popover (sibling of the header, so the header's
+          overflow-hidden can never clip it). It starts below the ruler and
+          scrolls internally, so all speakers stay inside the timeline
+          section without ever covering the time labels. */}
+      {legendOpen && (
+        <>
+          <button
+            aria-hidden
+            tabIndex={-1}
+            onClick={() => setLegendOpen(false)}
+            className="fixed inset-0 z-30 cursor-default bg-transparent"
+          />
+          <div className="absolute left-3 top-[68px] z-40 max-h-[10.5rem] w-80 max-w-[calc(100%-1.5rem)] overflow-y-auto rounded-xl border border-white/10 bg-[#0c1116] p-2 shadow-2xl [scrollbar-width:thin]">
+            <div className="mb-1 px-1.5 py-1 text-xs text-white/60">
+              {speakers.length} តួអង្គ · ពណ៌តាមតួអង្គ
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {speakers.map((speaker) => (
+                <span
+                  key={speaker.id}
+                  className="flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-1 text-xs text-white/70"
+                >
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ background: speaker.color, boxShadow: `0 0 6px ${speaker.color}80` }}
+                  />
+                  <span className="min-w-0 truncate font-khmer">{speaker.label}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
 
       {/* Body: track headers + scrollable tracks */}
       <div className="flex min-h-0 flex-1">
@@ -518,10 +601,6 @@ export function Timeline({
         <div
           ref={viewportRef}
           className="relative min-w-0 flex-1 overflow-auto bg-black/20 [scrollbar-color:rgba(255,255,255,.22)_transparent] [scrollbar-width:thin]"
-          onScroll={(event) => {
-            const target = event.currentTarget;
-            setScrollStart(target.scrollWidth ? (target.scrollLeft / target.scrollWidth) * total : 0);
-          }}
         >
           <div
             ref={contentRef}
@@ -551,23 +630,29 @@ export function Timeline({
                 scrubbingRef.current = false;
               }}
             >
-              {ticks.map((tick, i) => (
-                <span
-                  key={`${i}-${Math.round(tick)}`}
-                  className="absolute top-1 text-xs tabular-nums text-white/60"
-                  style={{
-                    ...leftStyle(tick),
-                    transform:
-                      i === 0
+              {ticks.map((tick, i) => {
+                const isFirst = i === 0;
+                const isLast = i === ticks.length - 1;
+                return (
+                  <span
+                    key={`${i}-${Math.round(tick)}`}
+                    className="absolute top-0 flex h-7 flex-col items-center whitespace-nowrap pt-1"
+                    style={{
+                      ...leftStyle(tick),
+                      transform: isFirst
                         ? "translateX(0)"
-                        : i === ticks.length - 1
+                        : isLast
                           ? "translateX(-100%)"
                           : "translateX(-50%)",
-                  }}
-                >
-                  {formatTime(tick)}
-                </span>
-              ))}
+                    }}
+                  >
+                    <span className="text-[11px] tabular-nums leading-none text-white/55">
+                      {formatTime(tick)}
+                    </span>
+                    <span className="mt-[3px] h-[5px] w-px bg-white/25" aria-hidden />
+                  </span>
+                );
+              })}
             </div>
 
             {/* V1 Video */}
@@ -595,15 +680,25 @@ export function Timeline({
                       boxShadow: active ? "0 0 0 2px rgba(251,191,36,0.9)" : undefined,
                     }}
                   >
-                    <span className="flex h-full flex-col justify-center gap-0.5 px-1.5 py-1">
-                      <span className="truncate text-xs font-semibold text-black/70">
-                        {segment.idx + 1}
-                        {speakerLabel(segment) ? ` · ${speakerLabel(segment)}` : ""}
-                      </span>
-                      <span className="line-clamp-2 font-khmer text-xs leading-snug text-black/75">
-                        {segment.text_km_final || segment.text_km_draft || segment.text_zh}
-                      </span>
-                    </span>
+                    {(() => {
+                      const w = blockWidthPx(segment);
+                      // Narrow blocks show colour only — text at this density
+                      // would cram and overlap; details stay in the tooltip.
+                      if (w < 26) return null;
+                      return (
+                        <span className="flex h-full min-w-0 flex-col justify-center gap-0.5 px-1.5 py-1">
+                          <span className="min-w-0 truncate text-[11px] font-semibold text-black/70">
+                            {segment.idx + 1}
+                            {w >= 64 && speakerLabel(segment) ? ` · ${speakerLabel(segment)}` : ""}
+                          </span>
+                          {w >= 120 && (
+                            <span className="line-clamp-2 min-w-0 font-khmer text-[11px] leading-snug text-black/75">
+                              {segment.text_km_final || segment.text_km_draft || segment.text_zh}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })()}
                   </button>
                 );
               })}
@@ -632,31 +727,39 @@ export function Timeline({
                     )}
                     style={blockStyle(segment)}
                   >
-                    <span className="flex h-full flex-col px-1 pt-0.5">
-                      <span className="truncate text-xs font-semibold text-emerald-100/80">
-                        {segment.idx + 1}
-                      </span>
-                      <span
-                        className="flex min-h-0 flex-1 items-end gap-[1px] pb-1"
-                        aria-hidden
-                      >
-                        {segBars.length > 0
-                          ? segBars.map((peak, i) => (
-                              <span
-                                key={i}
-                                className="flex-1 rounded-sm bg-emerald-300/70"
-                                style={{ height: `${Math.max(8, peak * 100)}%` }}
-                              />
-                            ))
-                          : DECORATIVE_BARS.map((h, i) => (
-                              <span
-                                key={i}
-                                className="flex-1 rounded-sm bg-emerald-300/25"
-                                style={{ height: `${h * 100}%` }}
-                              />
-                            ))}
-                      </span>
-                    </span>
+                    {(() => {
+                      const w = blockWidthPx(segment);
+                      if (w < 18) return null;
+                      return (
+                        <span className="flex h-full min-w-0 flex-col px-1 pt-0.5">
+                          <span className="min-w-0 truncate text-[11px] font-semibold text-emerald-100/80">
+                            {segment.idx + 1}
+                          </span>
+                          {w >= 28 && (
+                            <span
+                              className="flex min-h-0 flex-1 items-end gap-[1px] pb-1"
+                              aria-hidden
+                            >
+                              {segBars.length > 0
+                                ? segBars.map((peak, i) => (
+                                    <span
+                                      key={i}
+                                      className="flex-1 rounded-sm bg-emerald-300/70"
+                                      style={{ height: `${Math.max(8, peak * 100)}%` }}
+                                    />
+                                  ))
+                                : DECORATIVE_BARS.map((h, i) => (
+                                    <span
+                                      key={i}
+                                      className="flex-1 rounded-sm bg-emerald-300/25"
+                                      style={{ height: `${h * 100}%` }}
+                                    />
+                                  ))}
+                            </span>
+                          )}
+                        </span>
+                      );
+                    })()}
                   </button>
                 );
               })}
@@ -710,11 +813,13 @@ export function Timeline({
                     )}
                     style={blockStyle(segment)}
                   >
-                    <span className="flex h-full items-center px-1.5">
-                      <span className="truncate font-khmer text-xs leading-snug text-violet-100/85">
-                        {segment.text_km_final || segment.text_km_draft || segment.text_zh}
+                    {blockWidthPx(segment) >= 64 && (
+                      <span className="flex h-full min-w-0 items-center px-1.5">
+                        <span className="min-w-0 truncate font-khmer text-xs leading-snug text-violet-100/85">
+                          {segment.text_km_final || segment.text_km_draft || segment.text_zh}
+                        </span>
                       </span>
-                    </span>
+                    )}
                   </button>
                 );
               })}

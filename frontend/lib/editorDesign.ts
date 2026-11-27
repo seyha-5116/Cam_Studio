@@ -71,7 +71,7 @@ export const CREATOR_ANIMATIONS: { id: CreatorAnimation; label: string; effect: 
 ];
 
 export const DEFAULT_EDITOR_DESIGN: EditorDesign = {
-  frameRatio: "source",
+  frameRatio: "16:9",
   videoFit: "contain",
   videoZoom: 1,
   captionFont: "Noto Sans Khmer",

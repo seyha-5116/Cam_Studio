@@ -10,7 +10,7 @@ export function Logo({ compact = false, className }: { compact?: boolean; classN
       </div>
       {!compact && (
         <div className="leading-tight">
-          <div className="text-[15px] font-semibold tracking-tight text-white">KhmerDub</div>
+          <div className="text-[15px] font-semibold tracking-tight text-white">CamDub Studio</div>
           <div className="text-[9px] font-medium uppercase tracking-[0.24em] text-faint">
             AI Dubbing Studio
           </div>

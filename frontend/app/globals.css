@@ -29,6 +29,10 @@
     min-height: 100vh;
     letter-spacing: 0;
     font-size: 15.5px;
+    /* Responsive safety net: a wide child (fixed-width panel, long Khmer
+       label, unbroken string) must never force the whole page sideways.
+       `clip` (not `hidden`) keeps position: sticky working. */
+    overflow-x: clip;
   }
 
   ::selection {
@@ -243,6 +247,9 @@
 
   .panel {
     position: relative;
+    /* Grid/flex children default to min-width: auto, so a panel with
+       wide content can blow its column out on narrow screens. */
+    min-width: 0;
     border-radius: var(--radius-lg);
     background: linear-gradient(155deg, rgba(22, 39, 41, 0.91), rgba(14, 26, 29, 0.9));
     border: 1px solid rgba(199, 225, 212, 0.105);
@@ -769,4 +776,13 @@
 .editor-tab:focus-visible {
   outline: 2px solid rgba(52, 211, 153, 0.75);
   outline-offset: 2px;
+}
+/* Responsive: on phones, long Khmer button labels may wrap instead of
+   forcing their row wider than the screen (.btn is nowrap by default). */
+@media (max-width: 480px) {
+  .btn {
+    white-space: normal;
+    text-align: center;
+    line-height: 1.35;
+  }
 }

@@ -329,6 +329,32 @@ def preview_url(url: str) -> dict[str, Any]:
     }
 
 
+
+def _download_error_message(exc: Exception) -> str:
+    """Turn a yt-dlp failure into a clear Khmer error for the UI.
+
+    The most common case is YouTube's bot check ("Sign in to confirm
+    you're not a bot" / HTTP 429): the download never starts, so Ingest
+    used to sit at 2% with no explanation. Tell the user what happened
+    and what to do instead (upload the MP4 file directly).
+    """
+    low = str(exc).casefold()
+    if any(m in low for m in ("sign in to confirm", "not a bot", "login required", "429", "too many requests")):
+        return (
+            "YouTube បានបដិសេធការទាញយក (bot check / sign-in required)។ "
+            "សូមទាញយកវីដេអូជា MP4 នៅលើកុំព្យូទ័ររបស់អ្នក (yt-dlp ជាមួយ --cookies-from-browser) "
+            "ហើយ upload ឯកសារចូល CamDub Studio ជំនួសឱ្យដាក់លីង។"
+        )
+    if any(m in low for m in ("private video", "video unavailable", "video is unavailable", "not found", "404")):
+        return "រកមិនឃើញវីដេអូនេះទេ ឬវីដេអូជា private។ សូមពិនិត្យតំណ ឬ upload ឯកសារ MP4 ដោយផ្ទាល់។"
+    if any(m in low for m in ("timed out", "timeout", "failed to establish", "connection refused", "network is unreachable")):
+        return (
+            "ការភ្ជាប់ទៅ YouTube បានបរាជ័យ (timeout / គ្មានអ៊ីនធឺណិត)។ "
+            "សូមពិនិត្យអ៊ីនធឺណិត ហើយសាកម្តងទៀត ឬ upload ឯកសារ MP4 ដោយផ្ទាល់។"
+        )
+    return f"ការទាញយកវីដេអូបរាជ័យ៖ {exc}"
+
+
 def download_video(
     url: str,
     out_dir: Path,
@@ -356,7 +382,7 @@ def download_video(
             progress(100, "ទាញយករួចរាល់")
 
     ff = ffmpeg()
-    params: dict[str, Any] = {
+    base_params: dict[str, Any] = {
         "outtmpl": str(target),
         # Merge only when FFmpeg is available; otherwise request a single
         # ready-to-play MP4 so yt-dlp never needs a post-processing merge.
@@ -375,11 +401,29 @@ def download_video(
         "overwrites": False,
     }
     if ff:
-        params["merge_output_format"] = "mp4"
-    with yt_dlp.YoutubeDL(params) as ydl:
-        info = ydl.extract_info(url, download=True)
+        base_params["merge_output_format"] = "mp4"
+    # YouTube bot-checks the default web client from some IPs/networks and
+    # the download then never starts (Ingest sat at 2% forever). Try other
+    # player clients in order: web first (best quality + cookies), then
+    # android_music (offers 720p DASH where plain android only offers 360p),
+    # then android as a last resort. A failed client must not hide the
+    # real reason: the last error is re-raised as a clear Khmer message.
+    last_error: Exception | None = None
+    info: dict[str, Any] | None = None
+    for client in ("web", "android_music", "android"):
+        params = dict(base_params)
+        params["extractor_args"] = {"youtube": {"player_client": [client]}}
+        try:
+            with yt_dlp.YoutubeDL(params) as ydl:
+                info = ydl.extract_info(url, download=True)
+            if info:
+                break
+        except Exception as exc:  # noqa: BLE001 - try the next client
+            last_error = exc
+            LOGGER.warning("yt-dlp download with player_client=%s failed: %s", client, exc)
+            continue
     if not info:
-        raise RuntimeError("ការទាញយកបរាជ័យ។")
+        raise RuntimeError(_download_error_message(last_error)) if last_error else RuntimeError("ការទាញយកបរាជ័យ។")
     if info.get("is_live") or _info_has_drm(info):
         raise RuntimeError("វីដេអូនេះមិនអាចទាញយកបានទេ (live/DRM)។")
     # yt-dlp leaves ``.part`` files when a network request is interrupted.

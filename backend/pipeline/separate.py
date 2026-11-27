@@ -17,6 +17,7 @@ from typing import Callable
 
 import numpy as np
 
+import db
 from pipeline.base import Reporter, audio_dir, project_dir
 from providers import media
 
@@ -47,6 +48,15 @@ def _cuda_available() -> bool:
     except (ImportError, OSError, RuntimeError) as exc:
         LOGGER.warning("CUDA is unavailable for Demucs; using CPU: %s", exc)
         return False
+
+
+def cuda_runtime_status() -> dict:
+    available = _cuda_available()
+    return {
+        "available": available,
+        "device_count": 1 if available else 0,
+        "detail": "CUDA GPU available for Demucs" if available else "CPU mode",
+    }
 
 
 def _run_demucs_isolated(
@@ -442,24 +452,40 @@ def _separate(
     progress_callback: Callable[[float, int, int], None] | None = None,
     preset: str = "balanced",
     project_id: str | None = None,
+    device_state: dict[str, str] | None = None,
 ) -> Path:
     if project_id:
         with _WORKER_LOCK:
             _CANCELLED_WORKERS.discard(project_id)
     model_cache = model_cache or audio_folder.parent / "models" / "torch"
     model_cache.mkdir(parents=True, exist_ok=True)
-    requested = os.getenv("KHMERDUB_DEMUCS_DEVICE", "auto").strip().lower()
+    settings_device = str(db.get_settings().get("demucs_device") or "auto").strip().lower()
+    requested = settings_device if settings_device in {"auto", "cpu", "cuda"} else os.getenv(
+        "KHMERDUB_DEMUCS_DEVICE", "auto"
+    ).strip().lower()
     # Balanced uses a smaller apply_model overlap (0.1 vs 0.25): the extra
     # overlapped segment work mostly guards chunk edges, and 0.1 keeps that
     # while cutting ~15% of the model passes. Quality keeps 0.25 + 1 shift.
     os.environ["KHMERDUB_DEMUCS_OVERLAP"] = "0.25" if preset == "quality" else "0.1"
     os.environ["KHMERDUB_DEMUCS_SHIFTS"] = "1" if preset == "quality" else "0"
-    use_cuda = requested not in {"cpu", "false", "0"} and _cuda_available()
-    attempts: list[tuple[str, bool]] = []
-    if use_cuda:
-        attempts.append(("cuda", False))
-        attempts.append(("cuda", True))
-    attempts.append(("cpu", False))
+    cuda_available = _cuda_available()
+    if requested == "cuda" and not cuda_available:
+        raise RuntimeError(
+            "បានជ្រើស CUDA សម្រាប់ការបំបែកសំឡេង ប៉ុន្តែ CUDA មិនអាចប្រើបានទេ។ "
+            "សូមដំឡើង backend/requirements-gpu.txt ឬជ្រើស 'auto'/'cpu' ក្នុង Settings។"
+        )
+    if requested == "cpu":
+        attempts = [("cpu", False)]
+    elif cuda_available:
+        attempts = [("cuda", False), ("cuda", True), ("cpu", False)]
+    else:
+        LOGGER.warning(
+            "CUDA is unavailable; Demucs is using CPU (auto fallback). "
+            "Install backend/requirements-gpu.txt for GPU separation."
+        )
+        attempts = [("cpu", False)]
+    if device_state is not None:
+        device_state["device"] = "CUDA" if cuda_available and requested != "cpu" else "CPU"
     with tempfile.TemporaryDirectory(
         prefix="demucs-", dir=str(audio_folder)
     ) as temporary:
@@ -495,6 +521,8 @@ def _separate(
                     index + 1,
                     len(attempts),
                 )
+                if device_state is not None:
+                    device_state["device"] = "CUDA" if device == "cuda" else "CPU"
                 break
             except Exception as exc:
                 if project_id:
@@ -567,15 +595,24 @@ async def run(project: dict, report: Reporter) -> None:
     await report(1)
     model_cache = project_dir(project["id"]).parents[1] / "models" / "torch"
     loop = asyncio.get_running_loop()
+    device_state: dict[str, str] = {}
 
     def progress(pct: float, done: int, total: int) -> None:
         future = asyncio.run_coroutine_threadsafe(
-            report(max(1, min(99, pct)), items_done=done, items_total=total, substage="demucs_chunk"),
+            report(
+                max(1, min(99, pct)),
+                items_done=done,
+                items_total=total,
+                substage="demucs_chunk",
+                device=device_state.get("device"),
+            ),
             loop,
         )
         # Wait so updates remain ordered and are persisted at the stage reporter's throttle.
         future.result()
 
-    await asyncio.to_thread(_separate, source, folder, model_cache, progress, preset, project["id"])
+    await asyncio.to_thread(
+        _separate, source, folder, model_cache, progress, preset, project["id"], device_state
+    )
     background.with_suffix(".preset").write_text(preset, encoding="utf-8")
-    await report(100)
+    await report(100, device=device_state.get("device"))

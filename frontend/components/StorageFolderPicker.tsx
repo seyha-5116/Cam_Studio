@@ -66,7 +66,7 @@ export function StorageFolderPicker({ initialPath, onChoose, onClose }: {
         {error && <p role="alert" className="mt-3 rounded-lg border border-rose-400/20 bg-rose-400/[0.05] px-3 py-2 text-[12px] text-rose-200/85">{error}</p>}
         {notice && <p role="status" className="mt-3 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.05] px-3 py-2 text-[12px] text-emerald-100/80">{notice}</p>}
         <div className="mt-4 flex flex-wrap justify-between gap-2">
-          {listing?.current ? <button disabled={creating || loading} onClick={createTempFolder} className="btn btn-ghost btn-sm font-khmer">{creating ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} បង្កើតថត KhmerDubTemp នៅទីនេះ</button> : <span className="self-center font-khmer text-[11px] text-white/35">ជ្រើសថាសដើម្បីមើលថត។</span>}
+          {listing?.current ? <button disabled={creating || loading} onClick={createTempFolder} className="btn btn-ghost btn-sm font-khmer">{creating ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} បង្កើតថត CamDubTemp នៅទីនេះ</button> : <span className="self-center font-khmer text-[11px] text-white/35">ជ្រើសថាសដើម្បីមើលថត។</span>}
           <div className="ml-auto flex gap-2">
             <button onClick={onClose} className="btn btn-ghost btn-sm font-khmer">បោះបង់</button>
             <button disabled={!listing?.current || loading} onClick={() => listing?.current && onChoose(listing.current)} className="btn btn-primary btn-sm font-khmer">ប្រើថតនេះ</button>

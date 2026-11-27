@@ -130,7 +130,7 @@ async def synthesize_strict(
     *,
     rate: str = "+0%",
     pitch: str = "+0Hz",
-    timeout: float = 20.0,
+    timeout: float = 60.0,
 ) -> bool:
     """Synthesize to ``out_path`` (atomically) or raise a typed TTSError.
 
@@ -182,7 +182,7 @@ async def synthesize(
     *,
     rate: str = "+0%",
     pitch: str = "+0Hz",
-    timeout: float = 20.0,
+    timeout: float = 60.0,
 ) -> bool:
     """Backwards-compatible bool API: False on any failure (see synthesize_strict)."""
     try:

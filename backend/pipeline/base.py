@@ -12,6 +12,47 @@ from pipeline.demo_data import SCRIPT
 
 Reporter = Callable[..., Awaitable[None]]
 
+_THAI_TO_KHMER: dict[str, str] = {
+    "ก": "ក", "ข": "ខ", "ค": "គ", "ฆ": "ឃ", "ง": "ង",
+    "จ": "ច", "ฉ": "ឆ", "ช": "ជ", "ซ": "ស", "ฌ": "ឈ", "ญ": "ញ",
+    "ด": "ដ", "ต": "ត", "ถ": "ថ", "ท": "ទ", "ธ": "ធ", "น": "ន",
+    "บ": "ប", "ป": "ប", "ผ": "ផ", "พ": "ព", "ฟ": "ហ", "ภ": "ភ", "ม": "ម",
+    "ย": "យ", "ร": "រ", "ล": "ល", "ว": "វ", "ศ": "ស", "ษ": "ស",
+    "ส": "ស", "ห": "ហ", "ฬ": "ល", "อ": "អ", "ฮ": "ហ",
+    "ะ": "ះ", "ั": "ា", "ิ": "ី", "ี": "ី", "ุ": "ុ", "ู": "ូ",
+    "เ": "េ", "แ": "ែ", "โ": "ោ", "ใ": "ៃ", "ไ": "ៃ", "ำ": "ាំ",
+    "ํ": "ំ", "ๅ": "ោ", "ฤ": "្ឫ", "ฦ": "្ឫ", "ฯ": "។",
+    "๐": "០", "๑": "១", "๒": "២", "๓": "៣", "๔": "៤",
+    "๕": "៥", "๖": "៦", "๗": "៧", "๘": "៨", "๙": "៩",
+}
+
+
+_LAO_TO_KHMER: dict[str, str] = {
+    "ຍ": "យ", "ຣ": "រ", "ຮ": "ហ", "ໜ": "ន", "ໝ": "ម",
+}
+
+
+def clean_foreign_script(text: str | None) -> str:
+    if not text:
+        return ""
+    result: list[str] = []
+    for character in text:
+        code = ord(character)
+        if 0x0E80 <= code <= 0x0EFF:
+            lao_replacement = _LAO_TO_KHMER.get(character)
+            if lao_replacement is not None:
+                result.append(lao_replacement)
+                continue
+            character = chr(code - 0x80)
+            code = ord(character)
+        if 0x0E00 <= code <= 0x0EFF:
+            replacement = _THAI_TO_KHMER.get(character)
+            if replacement is not None:
+                result.append(replacement)
+            continue
+        result.append(character)
+    return re.sub(r"\s+", " ", "".join(result)).strip()
+
 
 def project_dir(project_id: str) -> Path:
     project = db.get_project(project_id)

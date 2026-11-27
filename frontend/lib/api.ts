@@ -207,10 +207,10 @@ export const api = {
     request<{ coverage: number; missing: number; total: number; translation_issues: number; flags: SegmentFlag[]; blocking: boolean }>(
       `/api/projects/${id}/coverage`
     ),
-  verify: (id: string) =>
+  verify: (id: string, overrideCoverage = false) =>
     request<{ ok: boolean; coverage: number; flags: SegmentFlag[]; total: number }>(
       `/api/projects/${id}/verify`,
-      { method: "POST" }
+      { method: "POST", body: JSON.stringify({ override_coverage: overrideCoverage }) }
     ),
   repairTranslationIssues: (id: string) =>
     request<{

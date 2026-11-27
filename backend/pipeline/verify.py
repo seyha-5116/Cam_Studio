@@ -2,27 +2,44 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import re
+from typing import Any
 
 import config
 from db import (
     add_flag,
     add_flags_batch,
+    add_flag_exemptions,
+    add_version,
+    clear_flag_exemptions,
     clear_flags,
     clear_flags_by_kind,
+    clear_repair_review,
+    clear_segment_flags_by_kind,
+    get_flag_exemptions,
     get_flags,
     get_glossary,
+    get_repair_review,
     get_segments,
     get_settings,
+    record_repair_review,
     update_project,
+    update_segment,
 )
 from pipeline.base import Reporter
 from providers import llm
 
+LOGGER = logging.getLogger(__name__)
+
 KHMER_RE = re.compile(r"[\u1780-\u17ff]")
 FOREIGN_SCRIPT_RE = re.compile(r"[\u0e00-\u0eff\u0980-\u09ff\u1200-\u137f\u3400-\u9fff]")
-NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
-CHINESE_AMOUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([万萬亿億])(?:\s*(\d+(?:\.\d+)?))?")
+# Commas are thousand separators, not separate numbers: "1,000" is one
+# amount (1000), not "1" and "000" — the old pattern flagged every
+# comma-formatted number as a mismatch.
+NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+CHINESE_AMOUNT_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([万萬亿億])(?:\s*([\d,]+(?:\.\d+)?))?")
 KHMER_DIGIT_TRANSLATION = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
 # Khmer number words (longest first when matching) and large-number units.
 # "5.5លាន" and "ប្រាំលានកន្លះ" both mean 5,500,000; a bare "ប្រាំ" means 5.
@@ -50,6 +67,10 @@ KHMER_NUMBER_WORDS: dict[str, float] = {
     "បី": 3,
     "ដប់": 10,
     "ម្ភៃ": 20,
+    # "កន្លះ" is a half: "មួយកន្លះ" is 1.5, "ពីរកន្លះលាន" is 2,500,000.
+    # Without it every "X.5" source amount was flagged as a number mismatch
+    # even though the Khmer was correct.
+    "កន្លះ": 0.5,
 }
 KHMER_UNIT_WORDS: dict[str, float] = {
     "លាន": 1_000_000,
@@ -128,6 +149,14 @@ def _amounts_match(expected: float, amounts: set[float]) -> bool:
     tolerance = max(1.0, abs(expected) * 0.001)
     return any(abs(amount - expected) <= tolerance for amount in amounts)
 BATCH = config.LLM_BATCH_SIZE
+# How many times the auto-repair loop may ask the AI about the same project
+# in one pipeline run. A line the AI cannot fix twice is declared
+# "needs a human" instead of being asked forever.
+AUTO_REPAIR_MAX_ATTEMPTS = 3
+# After this many failed AI attempts on one line (same text), the line is
+# declared "needs a human" with its reason and is never re-asked until a
+# human edits the text.
+REPAIR_FAIL_LIMIT = 2
 TRANSLATION_FLAG_KINDS = {"missing_translation", "foreign_script", "meaning", "numbers", "glossary"}
 
 SYSTEM = (
@@ -202,7 +231,7 @@ def _basic_flags(
         flags.append(("foreign_script", "អត្ថបទមានអក្សរភាសាផ្សេងលាយជាមួយខ្មែរ"))
     if draft and (len(final) < len(draft) * 0.35 or len(final) > len(draft) * 2.5):
         flags.append(("length", "ប្រវែងអត្ថបទខុសគ្នាខ្លាំង"))
-    src_numbers = NUMBER_RE.findall(source)
+    src_numbers = [n.replace(",", "") for n in NUMBER_RE.findall(source)]
     # Normalize Chinese large-number units into numeric amounts. For example,
     # 500万 and a Khmer subtitle saying ៥ លាន both mean 5,000,000.
     km_text = final.translate(KHMER_DIGIT_TRANSLATION)
@@ -211,16 +240,16 @@ def _basic_flags(
     for match in CHINESE_AMOUNT_RE.finditer(source):
         amount, unit, remainder = match.groups()
         multiplier = 100_000_000 if unit in {"亿", "億"} else 10_000
-        total = float(amount) * multiplier
+        total = float(amount.replace(",", "")) * multiplier
         if remainder:
             # The group after 亿 is a 万 group: 1亿5000万 is 150,000,000, not
             # 100,005,000. Scale it only when it is followed by 万/萬 (the
             # explicit unit); a trailing group after 万 itself is plain.
             following = source[match.end():match.end() + 1]
             if unit in {"亿", "億"} and following in {"万", "萬"}:
-                total += float(remainder) * 10_000
+                total += float(remainder.replace(",", "")) * 10_000
             else:
-                total += float(remainder)
+                total += float(remainder.replace(",", ""))
         source_amounts.append(total)
     number_mismatch = False
     if source_amounts:
@@ -262,6 +291,10 @@ def refresh_basic_flags(
     ``exempt`` maps segment id -> flag kinds the caller has already reviewed
     and accepted (e.g. an LLM "pass" in repair): those kinds are not re-added
     for those segments, so a reviewed pass cannot be undone by this refresh.
+    Exemptions recorded in the database (AI "pass" verdicts persisted by
+    repair) are honoured too, so an export's own refresh cannot undo a pass
+    the AI already gave. Exemptions are cleared when a line's text changes,
+    so a fresh check always runs on new text.
     """
     current_segments = segments if segments is not None else get_segments(project_id)
     clear_flags_by_kind(
@@ -269,17 +302,396 @@ def refresh_basic_flags(
         ["missing_translation", "foreign_script", "length", "numbers", "glossary"],
     )
     prepared = _prepare_glossary(get_glossary(project_id))
+    stored_exempt = get_flag_exemptions(project_id)
     pending_flags: list[tuple[int, str, str]] = []
     for seg in current_segments:
         if seg.get("non_dialogue"):
             continue
-        skipped = (exempt or {}).get(seg["id"], set())
+        skipped = (exempt or {}).get(seg["id"], set()) | stored_exempt.get(
+            seg["id"], set()
+        )
         for kind, reason in _basic_flags(seg, [], prepared):
             if kind in skipped:
                 continue
             pending_flags.append((seg["id"], kind, reason))
     # One transaction for the whole refresh instead of one DB write per flag.
     add_flags_batch(project_id, pending_flags)
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+REPAIR_SYSTEM = (
+    "You are a careful Chinese-to-Khmer subtitle translation reviewer. For each line, "
+    "compare the Chinese source with the Khmer and the nearby dialogue. Verifier notes "
+    "can be false positives: if the Khmer preserves the source meaning, choose pass and "
+    "return the original Khmer unchanged. Choose fix only for a concrete material error "
+    "such as reversed meaning, omitted negation, wrong person/number, or missing key fact. "
+    "Do not flag style, brevity, natural adaptation, or uncertain context. For fix, produce "
+    "concise natural spoken Khmer, preserve names/numbers, and add no facts. If uncertain, "
+    "choose review and explain briefly in reason why a human should look. Return strict JSON only: "
+    "{\"segments\": {\"idx\": {\"action\":\"pass|fix|review\",\"text\":\"Khmer line\",\"reason\":\"...\"}}}."
+)
+
+
+def _needs_human_list(
+    project_id: str, segments: list[dict] | None = None
+) -> list[dict[str, Any]]:
+    """Lines already declared "needs a human", with kinds and reasons.
+
+    These are the lines no auto-fix will touch again until a human edits
+    their text — the Review queue, not a silent retry loop.
+    """
+    current = segments if segments is not None else get_segments(project_id)
+    by_id = {seg["id"]: seg for seg in current}
+    memory = get_repair_review(project_id)
+    flags = get_flags(project_id)
+    kinds_by_segment: dict[int, list[str]] = {}
+    for flag in flags:
+        if flag.get("kind") in TRANSLATION_FLAG_KINDS and flag.get("segment_id") in by_id:
+            kinds_by_segment.setdefault(int(flag["segment_id"]), []).append(
+                str(flag.get("kind"))
+            )
+    out: list[dict[str, Any]] = []
+    for seg_id, state in memory.items():
+        if not state.get("needs_human") or seg_id not in by_id:
+            continue
+        seg = by_id[seg_id]
+        reason = state.get("last_reason") or ", ".join(
+            sorted(set(kinds_by_segment.get(seg_id, [])))
+        )
+        out.append(
+            {
+                "idx": _safe_int(seg.get("idx")),
+                "segment_id": seg_id,
+                "kinds": sorted(set(kinds_by_segment.get(seg_id, []))),
+                "reason": reason or "ត្រូវការអ្នកពិនិត្យដោយដៃ",
+            }
+        )
+    return sorted(out, key=lambda item: item["idx"])
+
+
+async def review_flagged_segments(
+    project_id: str,
+    settings: dict,
+    *,
+    segments: list[dict] | None = None,
+) -> dict[str, Any]:
+    """One AI review pass over the currently flagged translation lines.
+
+    Shared by the pipeline auto-repair loop and the Repair button endpoint,
+    so both ask the AI the same way and both remember its answers.
+
+    Lines already declared "needs a human" are skipped — the AI is never
+    re-asked about them until a human edits the text. A line the AI cannot
+    fix in REPAIR_FAIL_LIMIT attempts is declared "needs a human" with its
+    exact reason, so the same lines stop coming back on every run.
+    Raises the provider error when the AI call itself fails (the caller
+    turns it into a 503 or logs it and stops the loop).
+    """
+    current = segments if segments is not None else get_segments(project_id)
+    spoken = [s for s in current if not s.get("non_dialogue")]
+    # Refresh first: target selection must use current flags, not stale ones.
+    refresh_basic_flags(project_id, spoken)
+    flags = get_flags(project_id)
+    flagged_ids = {
+        flag.get("segment_id")
+        for flag in flags
+        if flag.get("kind") in TRANSLATION_FLAG_KINDS
+    }
+    by_id = {segment["id"]: position for position, segment in enumerate(spoken)}
+    targets = [spoken[by_id[sid]] for sid in flagged_ids if sid in by_id]
+    locked = [seg for seg in targets if seg.get("locked")]
+    targets = [seg for seg in targets if not seg.get("locked")]
+
+    memory = get_repair_review(project_id)
+    skipped_ids = {
+        seg["id"] for seg in targets if memory.get(seg["id"], {}).get("needs_human")
+    }
+    reviewable = [seg for seg in targets if seg["id"] not in skipped_ids]
+
+    def _remaining_now() -> int:
+        return translation_issue_count(get_flags(project_id), spoken)
+
+    if not reviewable:
+        return {
+            "reviewed": 0,
+            "changed": 0,
+            "locked": len(locked),
+            "remaining": _remaining_now(),
+            "coverage": coverage_of(spoken),
+            "passed": [],
+            "passed_ids": [],
+            "changed_ids": [],
+            "fixed": [],
+            "needs_human": _needs_human_list(project_id),
+            "skipped": len(skipped_ids),
+        }
+
+    decisions: dict[int, dict[str, Any]] = {}
+    batch_size = 8
+    ordered = sorted(reviewable, key=lambda item: _safe_int(item.get("idx")))
+    for offset in range(0, len(ordered), batch_size):
+        batch = ordered[offset : offset + batch_size]
+        lines = []
+        for segment in batch:
+            position = by_id[segment["id"]]
+            before = spoken[max(0, position - 1)] if position else None
+            after = spoken[position + 1] if position + 1 < len(spoken) else None
+            reasons = [
+                str(flag.get("reason") or flag.get("kind"))
+                for flag in flags
+                if flag.get("segment_id") == segment["id"]
+                and flag.get("kind") in TRANSLATION_FLAG_KINDS
+            ]
+            record = {
+                "idx": segment.get("idx"),
+                "source_zh": segment.get("text_zh") or "",
+                "current_khmer": segment.get("text_km_final") or "",
+                "flag_notes": reasons,
+                "previous": (before or {}).get("text_km_final") or "",
+                "following": (after or {}).get("text_km_final") or "",
+            }
+            lines.append(json.dumps(record, ensure_ascii=False))
+        reply = await llm.complete(
+            "Review these flagged subtitle lines. Return one decision per idx:\n"
+            + "\n".join(lines),
+            REPAIR_SYSTEM,
+            {**settings, "llm_retries": 1},
+            retries=1,
+        )
+        parsed = llm.repair_json(reply or "")
+        raw = parsed.get("segments") if isinstance(parsed, dict) else None
+        if not isinstance(raw, dict):
+            raise ValueError("AI returned an invalid review response")
+        for segment in batch:
+            verdict = raw.get(str(segment.get("idx")))
+            if isinstance(verdict, dict):
+                decisions[segment["id"]] = verdict
+
+    changed_ids: set[int] = set()
+    reviewed_ids: set[int] = set()
+    passed_ids: set[int] = set()  # LLM "pass" verdicts: exempt from re-flagging below
+    failed_ids: set[int] = set()  # attempts recorded (no verdict / failed fix / review)
+    for segment in reviewable:
+        verdict = decisions.get(segment["id"])
+        prev = memory.get(segment["id"], {})
+        attempts = int(prev.get("attempts") or 0) + 1
+        flag_reasons = "; ".join(
+            str(flag.get("reason") or flag.get("kind"))
+            for flag in flags
+            if flag.get("segment_id") == segment["id"]
+            and flag.get("kind") in TRANSLATION_FLAG_KINDS
+        ) or "ប្រយោគនេះមានសញ្ញាបញ្ហាបកប្រែ"
+        if not verdict:
+            # The AI skipped this line entirely: count the attempt so the
+            # line is declared needs-human after repeated skips instead of
+            # being re-asked forever.
+            _record_failed_attempt(
+                project_id, segment["id"], attempts, "no_verdict",
+                "AI មិនបានផ្តល់ការសម្រេចសម្រាប់ប្រយោគនេះ",
+            )
+            failed_ids.add(segment["id"])
+            continue
+        action = str(verdict.get("action") or "review").lower()
+        original = str(segment.get("text_km_final") or "").strip()
+        candidate = str(verdict.get("text") or "").strip()
+        verdict_reason = str(verdict.get("reason") or "").strip() or flag_reasons
+        if action == "pass" and valid_khmer(original):
+            clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
+            reviewed_ids.add(segment["id"])
+            passed_ids.add(segment["id"])
+            record_repair_review(
+                project_id, segment["id"],
+                attempts=attempts, verdict="pass", reason=verdict_reason,
+            )
+        elif action == "fix":
+            # Do not discard a fix solely because it still contains foreign
+            # script on first check: strip the foreign characters and accept
+            # the cleaned line if it is valid Khmer. Only a candidate that is
+            # still invalid after cleanup keeps its flag.
+            cleaned = FOREIGN_SCRIPT_RE.sub("", candidate).strip()
+            accepted = candidate if valid_khmer(candidate) else (cleaned if valid_khmer(cleaned) else "")
+            if not accepted:
+                _record_failed_attempt(
+                    project_id, segment["id"], attempts, "fix_failed",
+                    f"AI មិនអាចកែប្រយោគនេះបាន៖ {flag_reasons}",
+                )
+                failed_ids.add(segment["id"])
+                continue
+            # Clear the old flags (including LLM "meaning" flags, which
+            # refresh_basic_flags never re-derives and never clears) so a
+            # successful fix actually leaves the line unflagged.
+            clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
+            reviewed_ids.add(segment["id"])
+            if accepted != original:
+                add_version(segment["id"], "ai_repair", original)
+                update_segment(
+                    segment["id"],
+                    text_km_final=accepted,
+                    refined=1,
+                    tts_path=None,
+                    tts_duration=None,
+                    tts_status="pending",
+                )
+                segment["text_km_final"] = accepted
+                segment["tts_path"] = None
+                segment["tts_duration"] = None
+                segment["tts_status"] = "pending"
+                changed_ids.add(segment["id"])
+            else:
+                # The AI "fixed" the line by returning the same text: the
+                # fix changed nothing, so the flag will return. Count the
+                # attempt instead of looping on identical text.
+                _record_failed_attempt(
+                    project_id, segment["id"], attempts, "fix_no_change",
+                    f"AI បានពិនិត្យហើយតែមិនបានកែអ្វីទេ៖ {flag_reasons}",
+                )
+                failed_ids.add(segment["id"])
+                continue
+            record_repair_review(
+                project_id, segment["id"],
+                attempts=attempts, verdict="fix", reason=verdict_reason,
+            )
+        else:  # "review" (or anything else): the AI is unsure — a human decides.
+            _record_failed_attempt(
+                project_id, segment["id"], attempts, "review", verdict_reason,
+            )
+            failed_ids.add(segment["id"])
+
+    # Re-run the deterministic checks on the new text, but do not re-add the
+    # numbers/glossary flags the LLM just reviewed and passed: that was the
+    # pass -> re-add loop that kept repaired segments blocked forever.
+    # Persist the "pass" verdicts as well: the export gate runs its own
+    # refresh afterwards, and without a stored exemption it would re-add
+    # the same flags and block the export again. A changed line gets a
+    # fresh check instead, so drop any old exemption for it.
+    if passed_ids:
+        add_flag_exemptions(project_id, passed_ids, {"numbers", "glossary"})
+    for segment_id in changed_ids:
+        clear_flag_exemptions(segment_id=segment_id)
+    refresh_basic_flags(
+        project_id,
+        spoken,
+        exempt={segment_id: {"numbers", "glossary"} for segment_id in passed_ids},
+    )
+    return {
+        "reviewed": len(reviewed_ids),
+        "changed": len(changed_ids),
+        "failed": len(failed_ids),
+        "locked": len(locked),
+        "remaining": _remaining_now(),
+        "coverage": coverage_of(spoken),
+        "passed": sorted(_safe_int(spoken[by_id[sid]].get("idx")) for sid in passed_ids),
+        "passed_ids": sorted(passed_ids),
+        "changed_ids": sorted(changed_ids),
+        "fixed": [
+            {"idx": _safe_int(spoken[by_id[sid]].get("idx"))}
+            for sid in sorted(changed_ids, key=lambda sid: _safe_int(spoken[by_id[sid]].get("idx")))
+        ],
+        "needs_human": _needs_human_list(project_id),
+        "skipped": len(skipped_ids),
+    }
+
+
+def _record_failed_attempt(
+    project_id: str,
+    segment_id: int,
+    attempts: int,
+    verdict: str,
+    reason: str,
+) -> None:
+    """Count a failed AI attempt; declare needs-human at the limit.
+
+    A line the AI cannot fix twice is not asked a third time — it waits
+    in the Review queue with its exact reason until a human edits it.
+    """
+    record_repair_review(
+        project_id,
+        segment_id,
+        attempts=attempts,
+        verdict=verdict,
+        reason=reason,
+        needs_human=attempts >= REPAIR_FAIL_LIMIT,
+    )
+
+
+async def auto_repair_loop(
+    project: dict,
+    report: Reporter,
+    settings: dict,
+    *,
+    max_attempts: int = AUTO_REPAIR_MAX_ATTEMPTS,
+) -> dict[str, Any]:
+    """Repair flagged lines inside the pipeline, then re-verify.
+
+    Runs at the end of the verify stage. Each attempt reviews the
+    currently flagged lines with the AI and re-runs the deterministic
+    checks on them. Lines the AI cannot fix are declared "needs a human"
+    (with reasons) and left in the Review queue — the loop never blocks
+    the pipeline: after max_attempts the job still completes 11/11 stages.
+    """
+    pid = project["id"]
+    summary: dict[str, Any] = {
+        "attempts": 0,
+        "fixed": 0,
+        "passed": 0,
+        "remaining": 0,
+        "needs_human": [],
+        "skipped_no_llm": False,
+        "error": None,
+    }
+    if not llm.is_live(settings):
+        LOGGER.info("auto-repair skipped for project %s: no live LLM", pid)
+        summary["skipped_no_llm"] = True
+        segments = get_segments(pid)
+        refresh_basic_flags(pid, segments)
+        summary["remaining"] = translation_issue_count(get_flags(pid), segments)
+        summary["needs_human"] = _needs_human_list(pid, segments)
+        return summary
+    for attempt in range(1, max_attempts + 1):
+        segments = get_segments(pid)
+        refresh_basic_flags(pid, segments)
+        remaining = translation_issue_count(get_flags(pid), segments)
+        summary["remaining"] = remaining
+        if remaining == 0:
+            break
+        summary["attempts"] = attempt
+        await report(
+            86 + 10 * attempt / max_attempts,
+            items_done=attempt,
+            items_total=max_attempts,
+            substage=f"Auto-repair {attempt}/{max_attempts}",
+        )
+        try:
+            result = await review_flagged_segments(pid, settings)
+        except Exception as exc:
+            LOGGER.warning(
+                "auto-repair attempt %d failed for project %s: %s", attempt, pid, exc
+            )
+            summary["error"] = str(exc)
+            break
+        summary["fixed"] += int(result.get("changed") or 0)
+        summary["passed"] += len(result.get("passed") or [])
+        summary["needs_human"] = result.get("needs_human") or []
+        summary["remaining"] = int(result.get("remaining") or 0)
+        # Re-verify the new text and store the fresh coverage.
+        segments = get_segments(pid)
+        refresh_basic_flags(pid, segments)
+        coverage = coverage_of(segments)
+        update_project(pid, coverage=coverage)
+        summary["remaining"] = translation_issue_count(get_flags(pid), segments)
+        if summary["remaining"] == 0:
+            break
+        if not result.get("reviewed") and not result.get("changed") and not result.get("failed"):
+            # Nothing moved: every remaining line is already declared
+            # needs-human, so another attempt would ask nothing new.
+            break
+    return summary
 
 
 async def _llm_check(
@@ -351,7 +763,7 @@ async def _llm_check(
         raise
 
 
-async def run(project: dict, report: Reporter) -> None:
+async def run(project: dict, report: Reporter, *, auto_repair: bool = True) -> None:
     pid = project["id"]
     segments = get_segments(pid)
     clear_flags(pid)
@@ -362,9 +774,16 @@ async def run(project: dict, report: Reporter) -> None:
     total = len(spoken)
     flagged_ids: set[int] = set()
     pending_flags: list[tuple[int, str, str]] = []
+    # AI "pass" verdicts are stored exemptions: a full pipeline re-run must
+    # not re-flag a line the AI already reviewed and passed, or repaired
+    # lines come back on every run.
+    stored_exempt = get_flag_exemptions(pid)
     checked = 0
     for seg in spoken:
+        skipped = stored_exempt.get(seg["id"], set())
         for kind, reason in _basic_flags(seg, [], prepared):
+            if kind in skipped:
+                continue
             pending_flags.append((seg["id"], kind, reason))
             flagged_ids.add(seg["id"])
         checked += 1
@@ -382,19 +801,32 @@ async def run(project: dict, report: Reporter) -> None:
         add_flags_batch(pid, pending_flags)
     await report(35, items_done=total, items_total=total, substage="deterministic checks")
 
+    settings = get_settings()
     await _llm_check(
         spoken,
-        get_settings(),
+        settings,
         pid,
         report,
         skip_ids=flagged_ids,
     )
     await report(85)
 
+    repair_summary = None
+    if auto_repair:
+        # Self-healing: fix what the AI can fix, then re-verify — inside
+        # the pipeline, so the user no longer has to repair the same lines
+        # by hand after every run.
+        repair_summary = await auto_repair_loop(project, report, settings)
+        await report(98)
+
+    segments = get_segments(pid)
     coverage = coverage_of(segments)
     update_project(pid, coverage=coverage)
     spoken = [s for s in segments if not s.get("non_dialogue")]
-    if spoken and coverage < 1.0 and config.REQUIRE_COVERAGE:
+    if spoken and coverage < 1.0:
+        # Lines still missing valid Khmer are flagged for the Review queue.
+        # They no longer fail the whole pipeline: the job must reach 11/11
+        # stages, and the export gate still protects the export itself.
         missing = sum(
             1
             for s in spoken
@@ -402,10 +834,11 @@ async def run(project: dict, report: Reporter) -> None:
             or FOREIGN_SCRIPT_RE.search((s.get("text_km_final") or "").strip())
         )
         if missing:
-            raise RuntimeError(
-                f"ការបកប្រែមិនពេញលេញ៖ នៅសល់ {missing}/{len(spoken)} ប្រយោគខ្វះអត្ថបទខ្មែរ ឬមានអក្សរភាសាផ្សេងលាយ។ "
-                "សូមកែ ឬបកប្រែឡើងវិញមុននាំចេញ។"
+            LOGGER.warning(
+                "verify: %d/%d lines still lack valid Khmer; flagged for review, pipeline continues",
+                missing,
+                len(spoken),
             )
     flags = get_flags(pid)
     await report(100)
-    print(f"[verify] project={pid} segments={len(segments)} coverage={coverage} flags={len(flags)}")
+    print(f"[verify] project={pid} segments={len(segments)} coverage={coverage} flags={len(flags)} repair={repair_summary}")

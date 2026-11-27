@@ -36,6 +36,23 @@ def make_demo_tone(path: Path, duration: float = 2.0, voice: str = "") -> Path:
     return path
 
 
+def _time_pair(seg: dict) -> tuple[float, float] | None:
+    """Return (start, end) seconds, or None when a segment has no usable times.
+
+    A segment with a missing or non-numeric timestamp must never kill a
+    whole export with a bare 500: it is skipped here and reported by the
+    coverage check instead.
+    """
+    try:
+        start = float(seg.get("start"))
+        end = float(seg.get("end"))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)) or end < start:
+        return None
+    return start, end
+
+
 def write_srt(path: Path, segments: list[dict], field: str = "text_km_final") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -56,8 +73,11 @@ def write_srt(path: Path, segments: list[dict], field: str = "text_km_final") ->
         text = (seg.get(field) or seg.get("text_km_draft") or "").strip()
         if not text:
             continue
+        times = _time_pair(seg)
+        if times is None:
+            continue
         lines.append(str(i))
-        lines.append(f"{stamp(seg['start'])} --> {stamp(seg['end'])}")
+        lines.append(f"{stamp(times[0])} --> {stamp(times[1])}")
         lines.append(text)
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
@@ -81,8 +101,11 @@ def write_vtt(path: Path, segments: list[dict], field: str = "text_km_final") ->
         text = (seg.get(field) or seg.get("text_km_draft") or "").strip()
         if not text:
             continue
+        times = _time_pair(seg)
+        if times is None:
+            continue
         lines.append(str(i))
-        lines.append(f"{stamp(seg['start'])} --> {stamp(seg['end'])}")
+        lines.append(f"{stamp(times[0])} --> {stamp(times[1])}")
         lines.append(text)
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")

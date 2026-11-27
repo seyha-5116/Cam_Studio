@@ -68,8 +68,43 @@ async def _download(project: dict, report: Reporter) -> Path | None:
                 f"ត្រូវការ ~{need / (1024**3):.1f}GB ប៉ុន្តែនៅសល់ {free / (1024**3):.1f}GB។"
             )
 
-    await report(2)
-    path = await asyncio.to_thread(media.download_video, url, folder, progress=hook)
+    await report(2, substage="download", force=True)
+    # Heartbeat: yt-dlp only fires its progress hook while bytes are
+    # actually downloading. If YouTube stalls the connection (bot check,
+    # throttling, info fetch), the UI used to sit silently at 2% for
+    # hours. Re-report every 30s so the stage visibly stays alive, and
+    # fail loudly after DOWNLOAD_TIMEOUT_SECONDS instead of hanging.
+    async def _heartbeat() -> None:
+        try:
+            while True:
+                await asyncio.sleep(30)
+                await report(2, substage="download", force=True)
+        except asyncio.CancelledError:
+            pass
+
+    heartbeat = asyncio.create_task(_heartbeat())
+    try:
+        timeout = int(getattr(config, "DOWNLOAD_TIMEOUT_SECONDS", 1800))
+        path = await asyncio.wait_for(
+            asyncio.to_thread(media.download_video, url, folder, progress=hook),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(
+            "ការទាញយកវីដេអូពី YouTube យូរពេក (លើស "
+            f"{int(getattr(config, 'DOWNLOAD_TIMEOUT_SECONDS', 1800)) // 60} នាទី) ហើយត្រូវបានបញ្ឈប់។ "
+            "YouTube អាចកំពុងទប់ស្កាត់ (bot check / throttling)។ "
+            "សូមទាញយកវីដេអូជា MP4 នៅលើកុំព្យូទ័ររបស់អ្នក ហើយ upload ឯកសារចូល CamDub Studio ជំនួសឱ្យដាក់លីង។"
+        ) from exc
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        # media.download_video already returns a clear Khmer message for
+        # bot-check / unavailable / network failures; keep it, do not
+        # replace it with a generic traceback.
+        raise RuntimeError(str(exc)) from exc
+    finally:
+        heartbeat.cancel()
     await report(8)
     return path
 

@@ -3,5 +3,6 @@
 --extra-index-url https://download.pytorch.org/whl/cu124
 nvidia-cublas-cu12==12.5.3.2
 nvidia-cudnn-cu12==9.3.0.75
+nvidia-cuda-nvrtc-cu12>=12.4,<13
 torch==2.6.0+cu124
 torchaudio==2.6.0+cu124

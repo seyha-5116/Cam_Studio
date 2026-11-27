@@ -15,7 +15,7 @@ from db import (
     set_glossary,
     update_segment,
 )
-from pipeline.base import Reporter, simulate
+from pipeline.base import Reporter, clean_foreign_script, simulate
 from pipeline.demo_data import SCRIPT
 from providers import llm
 
@@ -101,6 +101,26 @@ def _partial_map(data, segments) -> dict[int, str] | None:
     return result or None
 
 
+def _cleaned_partial_map(data, segments) -> dict[int, str] | None:
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("segments") if isinstance(data.get("segments"), dict) else data
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {
+        key: clean_foreign_script(value) if isinstance(value, str) else value
+        for key, value in raw.items()
+    }
+    return _partial_map({"segments": cleaned}, segments)
+
+
+def _cleaned_valid_map(data, segments) -> dict[int, str] | None:
+    result = _cleaned_partial_map(data, segments)
+    if result is None or len(result) != len(segments):
+        return None
+    return result
+
+
 async def _extract_glossary(segments, settings) -> None:
     if get_glossary_for(segments):
         LOGGER.info("Translation glossary cache hit for project %s", segments[0]["project_id"])
@@ -182,7 +202,7 @@ async def _translate_batch(
         {seg["idx"] for seg in batch},
     )
     reply = await llm.complete(prompt, SYSTEM, settings)
-    mapping = _valid_map(llm.repair_json(reply or ""), batch)
+    mapping = _cleaned_valid_map(llm.repair_json(reply or ""), batch)
     if mapping is not None:
         return mapping
 
@@ -192,7 +212,7 @@ async def _translate_batch(
         "script (U+1780–U+17FF), not Thai or Bengali. Keep every segment id."
     )
     reply = await llm.complete(retry_prompt, SYSTEM, settings)
-    mapping = _valid_map(llm.repair_json(reply or ""), batch)
+    mapping = _cleaned_valid_map(llm.repair_json(reply or ""), batch)
     if mapping is not None:
         return mapping
 
@@ -250,7 +270,7 @@ async def _translate_targets(
         if attempt:
             batch_prompt += "\n\nReturn strict JSON only. Include every target id and use Khmer script only."
         reply = await llm.complete(batch_prompt, SYSTEM, settings)
-        return _partial_map(llm.repair_json(reply or ""), batch)
+        return _cleaned_partial_map(llm.repair_json(reply or ""), batch)
 
     # Keep every valid response line even when a neighbor is malformed. Retry
     # and split only the lines that still fail Khmer-script validation.
@@ -294,7 +314,7 @@ async def _translate_targets(
             reply = await llm.complete(single_prompt, SINGLE_LINE_SYSTEM, settings)
             # Prefer the requested plain Khmer line; accept a correctly keyed
             # JSON reply too in case the provider ignores the output format.
-            plain = (reply or "").strip().strip('"“”` ')
+            plain = clean_foreign_script((reply or "").strip().strip('"“”` '))
             recovered = None
             if (
                 plain
@@ -316,7 +336,7 @@ async def _translate_targets(
                 corrected = await llm.complete(
                     correction_prompt, SINGLE_LINE_SYSTEM, settings
                 )
-                corrected_plain = (corrected or "").strip().strip('"“”` ')
+                corrected_plain = clean_foreign_script((corrected or "").strip().strip('"“”` '))
                 if corrected_plain and FOREIGN_SCRIPT_RE.search(corrected_plain):
                     corrected = await llm.complete(
                         "Clean this one subtitle draft. Replace every non-Khmer "
@@ -326,7 +346,7 @@ async def _translate_targets(
                         KHMER_ONLY_CLEANUP_SYSTEM,
                         settings,
                     )
-                    corrected_plain = (corrected or "").strip().strip('"“”` ')
+                corrected_plain = clean_foreign_script((corrected or "").strip().strip('"“”` '))
                 if (
                     corrected_plain
                     and KHMER_RE.search(corrected_plain)
@@ -337,12 +357,12 @@ async def _translate_targets(
                     recovered = {seg["idx"]: corrected_plain}
             if recovered is None:
                 parsed_reply = llm.repair_json(corrected or reply or "")
-                recovered = _partial_map(parsed_reply, [seg])
+                recovered = _cleaned_partial_map(parsed_reply, [seg])
                 if recovered is None and isinstance(parsed_reply, dict):
                     raw_values = parsed_reply.get("segments", parsed_reply)
                     if isinstance(raw_values, dict):
                         candidates = [
-                            value.strip().strip('"“”')
+                            clean_foreign_script(value.strip().strip('"“”'))
                             for value in raw_values.values()
                             if isinstance(value, str)
                             and KHMER_RE.search(value)
@@ -408,13 +428,13 @@ async def run(project: dict, report: Reporter) -> None:
         # Editor corrections are written to text_km_final. If an older draft is
         # malformed but the corrected final is valid Khmer, promote that saved
         # correction into the draft cache instead of asking AI to redo it.
-        saved_text = seg.get("text_km_draft")
+        saved_text = clean_foreign_script(seg.get("text_km_draft"))
         saved_map = _valid_map(
             {"segments": {str(seg["idx"]): saved_text}},
             [seg],
         )
         if saved_map is None:
-            saved_text = seg.get("text_km_final")
+            saved_text = clean_foreign_script(seg.get("text_km_final"))
         cached = _valid_map(
             {"segments": {str(seg["idx"]): saved_text}},
             [seg],

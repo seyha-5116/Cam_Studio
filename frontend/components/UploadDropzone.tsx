@@ -5,7 +5,7 @@ import { FileVideo2, HardDrive, UploadCloud, X } from "lucide-react";
 import { cn, formatBytes } from "@/lib/utils";
 import { useToast } from "@/components/ToastProvider";
 
-export const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2GB
+export const MAX_UPLOAD_BYTES = 4096 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ["mp4", "mov", "mkv", "mp3", "m4a", "flv"];
 
 export function isSupportedUploadFile(file: File): boolean {
@@ -19,7 +19,7 @@ export function isSupportedUploadFile(file: File): boolean {
 
 export function validateUploadFile(file: File): string | null {
   if (file.size > MAX_UPLOAD_BYTES) {
-    return "ឯកសារធំពេក។ ទំហំអតិបរមា 2GB។";
+    return "ឯកសារធំពេក។ ទំហំអតិបរមា 4GB។";
   }
   if (!isSupportedUploadFile(file)) {
     return "ប្រភេទឯកសារមិនគាំទ្រ។ សូមជ្រើស MP4, MOV, MKV, MP3, M4A ឬ FLV។";
@@ -61,6 +61,20 @@ export function UploadDropzone({
     onFile(next);
   };
 
+  const pickFiles = (files: FileList | null) => {
+    if (!files || files.length === 0) {
+      pick(null);
+      return;
+    }
+    if (files.length > 1) {
+      const problem = "អាចប្រើបានតែមួយឯកសារក្នុងមួយដង។ សូមជ្រើស ឬទម្លាក់ឯកសារតែមួយ។";
+      setError(problem);
+      toast("error", problem, "ឯកសារមិនត្រឹមត្រូវ");
+      return;
+    }
+    pick(files[0]);
+  };
+
   return (
     <div>
       <input
@@ -68,7 +82,7 @@ export function UploadDropzone({
         type="file"
         accept=".mp4,video/*,audio/*,.mkv,.flv,.mov,.m4a"
         className="hidden"
-        onChange={(event) => pick(event.target.files?.[0] || null)}
+        onChange={(event) => pickFiles(event.target.files)}
       />
       <div
         role="group"
@@ -89,8 +103,7 @@ export function UploadDropzone({
         onDrop={(event) => {
           event.preventDefault();
           setDragging(false);
-          const dropped = event.dataTransfer.files?.[0];
-          if (dropped) pick(dropped);
+          pickFiles(event.dataTransfer.files);
         }}
         className={cn(
           "relative flex min-h-[228px] cursor-pointer flex-col items-center justify-center overflow-hidden rounded-3xl border border-dashed px-6 py-10 text-center transition-all duration-300",
@@ -172,7 +185,7 @@ export function UploadDropzone({
           </div>
         )}
         <span className="absolute bottom-3 right-4 text-[9px] uppercase tracking-[0.18em] text-white/20">
-          Max 2GB
+          អតិបរមា 4GB
         </span>
       </div>
       {error && (

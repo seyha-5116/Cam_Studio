@@ -333,9 +333,9 @@ export function VideoStage({
             // eslint-disable-next-line @next/next/no-img-element
             <img src={assetUrl(poster)} alt="" className="absolute inset-0 h-full w-full object-cover opacity-30" />
           ) : null}
-          <div className="relative z-10 flex max-w-md flex-col items-center gap-2 px-6 text-center">
-            <div className="grid h-12 w-12 place-items-center rounded-2xl border border-white/10 bg-white/[0.04] text-white/60">
-              <Film size={20} />
+          <div className="relative z-10 flex max-w-md flex-col items-center gap-3 px-6 py-8 text-center">
+            <div className="grid h-14 w-14 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[0.04] text-white/60">
+              <Film size={22} />
             </div>
             <div className="font-khmer text-[14px] text-white/60">
               {failed ? "មិនអាចលេងវីដេអូនេះក្នុង browser បានទេ" : "មិនទាន់មានវីដេអូសម្រាប់គម្រោងនេះ"}
@@ -353,8 +353,8 @@ export function VideoStage({
 
   return (
     <div className="panel overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] bg-black/20 px-3 py-3 sm:px-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/[0.06] bg-black/20 px-3 py-3 sm:px-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5" role="group" aria-label="Video frame ratio">
             <span className="mr-1 font-khmer text-xs text-white/60">ស៊ុម</span>
             {(["source", "16:9", "9:16", "1:1", "4:5"] as const).map((ratio) => (
@@ -394,7 +394,7 @@ export function VideoStage({
             ))}
           </div>
         </div>
-        <div className="flex min-w-[190px] flex-1 items-center justify-end gap-2 sm:flex-none">
+        <div className="flex min-w-0 flex-1 items-center justify-end gap-2 sm:flex-none">
           <button
             type="button"
             onClick={() => onDesignChange({ videoZoom: Math.max(design.videoFit === "cover" ? 1 : 0.5, Math.round((design.videoZoom - 0.1) * 10) / 10) })}
@@ -413,7 +413,7 @@ export function VideoStage({
             step="5"
             value={Math.round(design.videoZoom * 100)}
             onChange={(event) => onDesignChange({ videoZoom: Number(event.target.value) / 100 })}
-            className="h-1.5 w-24 accent-emerald-300 sm:w-32"
+            className="h-1.5 w-20 min-w-0 accent-emerald-300 sm:w-32"
           />
           <button
             type="button"
@@ -484,7 +484,7 @@ export function VideoStage({
           <CreatorMark design={design} onPosition={onDesignChange} time={videoTime} playing={videoPlaying} />
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.06] px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-white/[0.06] px-3 py-2.5">
         <button
           onClick={() => setDub((value) => !value)}
           className={cn("btn btn-ghost btn-sm", dub ? "text-emerald-300" : "text-white/60")}

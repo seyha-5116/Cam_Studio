@@ -101,8 +101,8 @@ export function Inspector({
     <div className="panel overflow-hidden xl:sticky xl:top-24">
       <div className="relative border-b border-white/[0.06] px-4 py-3.5">
         <div className="pointer-events-none absolute -right-10 -top-16 h-32 w-32 rounded-full bg-emerald-400/10 blur-2xl" />
-        <div className="relative flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
+        <div className="relative flex min-w-0 items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
             <span
               className="grid h-9 w-9 place-items-center rounded-xl border text-xs font-semibold"
               style={{
@@ -113,15 +113,15 @@ export function Inspector({
             >
               {segment.idx + 1}
             </span>
-            <div>
-              <div className="font-khmer text-sm font-semibold text-white/85">ប្រយោគលម្អិត</div>
-              <div className="flex items-center gap-1.5 text-xs text-white/60">
-                <Clock3 size={11} />
+            <div className="min-w-0">
+              <div className="font-khmer truncate text-sm font-semibold text-white/85">ប្រយោគលម្អិត</div>
+              <div className="flex items-center gap-1.5 whitespace-nowrap text-xs text-white/60">
+                <Clock3 size={11} className="shrink-0" />
                 {formatTime(segment.start, true)} – {formatTime(segment.end, true)}
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             {segment.refined ? (
               <span className="chip chip-jade text-xs">Refined</span>
             ) : (
@@ -132,7 +132,7 @@ export function Inspector({
         </div>
       </div>
 
-      <div className="space-y-4 p-4">
+      <div className="space-y-5 p-4">
         <div>
           <div className="mb-1.5 flex items-center justify-between">
             <span className="eyebrow">Source · ZH</span>
@@ -158,7 +158,7 @@ export function Inspector({
             placeholder="អត្ថបទខ្មែរ…"
             className="text-sm"
           />
-          <div className="mt-2 flex items-center gap-2">
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
             <AudioButton
               src={segment.audio_url}
               label="ស្តាប់សំឡេង"
@@ -168,7 +168,7 @@ export function Inspector({
             <button
               onClick={() => onRegen(segment)}
               disabled={segment.locked}
-              className="btn btn-ghost btn-sm disabled:opacity-40"
+              className="btn btn-ghost btn-sm shrink-0 disabled:opacity-40"
             >
               <RefreshCw size={12} />
               <span className="font-khmer">TTS ឡើងវិញ</span>
@@ -178,7 +178,7 @@ export function Inspector({
               title={segment.locked ? "ដោះសោ" : "ចាក់សោ"}
               aria-label={segment.locked ? "ដោះសោ" : "ចាក់សោ"}
               className={cn(
-                "btn btn-ghost btn-sm ml-auto",
+                "btn btn-ghost btn-sm shrink-0",
                 segment.locked && "border-gold-400/25 text-gold-400"
               )}
             >
@@ -195,7 +195,7 @@ export function Inspector({
             <span className="font-khmer text-sm text-white/60">Refine ភាសាខ្មែរ</span>
             <span className="ml-auto chip text-xs">{refineMode}</span>
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-2">
             {[
               { id: "natural", label: "ធម្មជាតិ" },
               { id: "short", label: "ខ្លីខ្លឹម" },
@@ -206,7 +206,7 @@ export function Inspector({
                 key={mode.id}
                 onClick={() => onRefineMode(mode.id)}
                 className={cn(
-                  "rounded-lg border px-2 py-1.5 font-khmer text-xs transition-all",
+                  "rounded-lg border px-2.5 py-2 font-khmer text-xs transition-all",
                   refineMode === mode.id
                     ? "border-gold-400/35 bg-gold-400/10 text-gold-400"
                     : "border-white/[0.07] bg-white/[0.02] text-white/40 hover:border-white/15 hover:text-white/70"
@@ -216,7 +216,7 @@ export function Inspector({
               </button>
             ))}
           </div>
-          <div className="mt-2 grid gap-1.5">
+          <div className="mt-2.5 grid gap-2">
             <button
               onClick={() => onRefine(segment)}
               disabled={segment.locked}

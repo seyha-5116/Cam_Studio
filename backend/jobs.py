@@ -145,6 +145,7 @@ def initial_states() -> list[dict[str, Any]]:
             "items_total": None,
             "items_per_second": None,
             "eta_seconds": None,
+            "device": None,
         }
         for s in STAGES
     ]
@@ -160,6 +161,7 @@ def _merge_states(existing: Any) -> list[dict[str, Any]]:
         if old:
             state["status"] = old.get("status", "pending")
             state["pct"] = old.get("pct", 0)
+            state["device"] = old.get("device")
     return base
 
 
@@ -297,11 +299,14 @@ async def run_pipeline(project_id: str) -> None:
                 items_done: int | None = None,
                 items_total: int | None = None,
                 substage: str | None = None,
+                device: str | None = None,
                 force: bool = False,
             ) -> None:
                 nonlocal last_progress_sample
                 pct = max(0.0, min(100.0, float(pct)))
                 states[_index]["pct"] = round(pct, 1)
+                if device is not None:
+                    states[_index]["device"] = device
                 if items_done is not None:
                     sample_time = time.monotonic()
                     rate = None
