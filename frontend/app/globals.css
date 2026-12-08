@@ -1,4 +1,6 @@
 @import "../styles/tokens.css";
+@import "../styles/editor-tokens.css";
+@import "../styles/editor-shell.css";
 
 @tailwind base;
 @tailwind components;

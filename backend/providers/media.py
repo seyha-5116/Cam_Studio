@@ -19,6 +19,12 @@ import config
 
 LOGGER = logging.getLogger(__name__)
 
+# YouTube player clients tried in order when the default web client is
+# bot-checked (see preview_url / download_video). Web first (best quality
+# + cookies), then android_music (720p DASH where plain android only
+# offers 360p), then android as a last resort.
+YOUTUBE_PLAYER_CLIENTS: tuple[str, ...] = ("web", "android_music", "android")
+
 
 class MediaUnavailable(RuntimeError):
     """A required external binary/model is not installed."""
@@ -268,11 +274,28 @@ def preview_url(url: str) -> dict[str, Any]:
         "socket_timeout": 20,
         "extract_flat": False,
     }
-    try:
-        with yt_dlp.YoutubeDL(params) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as exc:
+    # Try every player client in order (same bot-check fallback as
+    # download_video): the default web client is bot-checked from some
+    # IPs/networks, and a fallback client can still read the metadata.
+    last_error: Exception | None = None
+    info: dict[str, Any] | None = None
+    for client in YOUTUBE_PLAYER_CLIENTS:
+        attempt_params = dict(params)
+        attempt_params["extractor_args"] = {"youtube": {"player_client": [client]}}
+        try:
+            with yt_dlp.YoutubeDL(attempt_params) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info:
+                break
+        except Exception as exc:  # noqa: BLE001 - try the next client
+            last_error = exc
+            LOGGER.warning("Video URL metadata lookup with player_client=%s failed: %s", client, exc)
+            continue
+    if not info:
+        if last_error is None:
+            raise ValueError("មិនអាចអានព័ត៌មានវីដេអូបានទេ។")
         LOGGER.exception("Video URL metadata lookup failed")
+        exc = last_error
         error_text = str(exc).casefold()
         if "winerror 10013" in error_text or "access permissions" in error_text:
             message = (
@@ -302,9 +325,6 @@ def preview_url(url: str) -> dict[str, Any]:
         else:
             message = "មិនអាចពិនិត្យវីដេអូបានទេ។ សូមពិនិត្យតំណ ហើយសាកម្តងទៀត ឬផ្ទុក MP4 ដោយផ្ទាល់។"
         raise ValueError(message) from exc
-
-    if not info:
-        raise ValueError("មិនអាចអានព័ត៌មានវីដេអូបានទេ។")
     if info.get("_type") == "playlist" or info.get("entries"):
         raise ValueError("តំណនេះជា playlist។ សូមបញ្ចូលតំណវីដេអូតែមួយ។")
     if info.get("is_live"):
@@ -410,7 +430,7 @@ def download_video(
     # real reason: the last error is re-raised as a clear Khmer message.
     last_error: Exception | None = None
     info: dict[str, Any] | None = None
-    for client in ("web", "android_music", "android"):
+    for client in YOUTUBE_PLAYER_CLIENTS:
         params = dict(base_params)
         params["extractor_args"] = {"youtube": {"player_client": [client]}}
         try:

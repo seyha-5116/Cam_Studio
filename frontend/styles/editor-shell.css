@@ -1,0 +1,1479 @@
+/* CamDub editor shell layout (Phase 2 of the editor UI rebuild).
+ *
+ * CSS grid with named areas. The shell lives INSIDE AppShell's <main>
+ * (max-w-[1560px], sticky 64px topbar, pt-6/lg:pt-8, pb-24), so on lg+ it
+ * takes `calc(100dvh - 64px - 2rem)` and reclaims main's pb-24 with a
+ * negative bottom margin. Do NOT touch AppShell (out of scope).
+ *
+ * No page-level scrolling: only panels scroll.
+ */
+
+.editor-shell {
+  display: grid;
+  grid-template-areas:
+    "topbar"
+    "workspace"
+    "actionbar"
+    "dock"
+    "statusbar";
+  grid-template-rows: 52px minmax(0, 1fr) 44px var(--editor-dock-height, 260px) 28px;
+  min-height: 100vh;
+  overflow: hidden;
+  background: var(--editor-ink);
+  color: var(--editor-text);
+  font-family: var(--editor-font-sans);
+  font-size: var(--editor-font-size-body);
+}
+
+@media (min-width: 1024px) {
+  .editor-shell {
+    height: calc(100dvh - 64px - 2rem);
+    min-height: 0;
+    margin-bottom: -6rem; /* reclaim AppShell main pb-24 */
+  }
+}
+
+.editor-shell-dock-collapsed {
+  grid-template-rows: 52px minmax(0, 1fr) 44px 40px 28px;
+}
+
+/* ── Areas ─────────────────────────────────────────────────────────────── */
+
+.editor-area-topbar {
+  grid-area: topbar;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  min-height: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--editor-border);
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.editor-area-workspace {
+  grid-area: workspace;
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--editor-left-width, 420px) 6px minmax(0, 1fr);
+  min-height: 0;
+}
+
+.editor-leftcol {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border-right: 1px solid var(--editor-border);
+  background: var(--editor-panel);
+}
+
+.editor-centercol {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--editor-ink);
+}
+
+.editor-inspector {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 38%;
+  min-height: 200px;
+  min-width: 0;
+  border-top: 1px solid var(--editor-border);
+  background: var(--editor-panel);
+}
+
+.editor-area-actionbar {
+  grid-area: actionbar;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  border-top: 1px solid var(--editor-border);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.editor-area-dock {
+  grid-area: dock;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--editor-border);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.editor-area-statusbar {
+  grid-area: statusbar;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 0;
+  padding: 0 12px;
+  overflow: hidden;
+  border-top: 1px solid var(--editor-border);
+  background: rgba(0, 0, 0, 0.3);
+  font-size: var(--editor-font-size-min);
+  color: var(--editor-text-secondary);
+}
+
+/* ── Dock ──────────────────────────────────────────────────────────────── */
+
+.editor-dock-resize {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -3px;
+  height: 6px;
+  z-index: 5;
+}
+
+.editor-dock-header {
+  flex: 0 0 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--editor-border);
+}
+
+.editor-dock-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-text);
+}
+
+.editor-dock-collapse {
+  margin-left: auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--editor-radius-control);
+  color: var(--editor-text-secondary);
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-dock-collapse:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-dock-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.editor-timeline-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px 12px;
+}
+
+/* ── Panel header ──────────────────────────────────────────────────────── */
+
+.editor-shell-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--editor-border);
+}
+
+.editor-shell-panel-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-text);
+  white-space: nowrap;
+}
+
+.editor-shell-panel-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ── Transport bar ─────────────────────────────────────────────────────── */
+
+.editor-transport {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--editor-border);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.editor-transport-btn {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--editor-radius-control);
+  color: rgba(255, 255, 255, 0.7);
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-transport-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-transport-play {
+  width: 40px;
+  height: 40px;
+  background: var(--editor-primary);
+  color: var(--editor-primary-ink);
+}
+
+.editor-transport-play:hover {
+  background: var(--editor-primary);
+  color: var(--editor-primary-ink);
+  filter: brightness(1.1);
+}
+
+.editor-transport-time {
+  margin-left: 4px;
+  font-size: 13px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-transport-spacer {
+  flex: 1 1 auto;
+}
+
+/* ── Tools rail ────────────────────────────────────────────────────────── */
+
+.editor-tools-rail {
+  flex: 0 0 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 8px 4px;
+  overflow-y: auto;
+  border-right: 1px solid var(--editor-border);
+}
+
+.editor-rail-btn {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 2px;
+  border-radius: var(--editor-radius-control);
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 11px;
+  line-height: 1.2;
+  text-align: center;
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-rail-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-rail-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.editor-rail-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+}
+
+.editor-rail-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-rail-badge {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--editor-amber);
+  color: #1a1200;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* ── Action bar ────────────────────────────────────────────────────────── */
+
+.editor-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--editor-chip-h);
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--editor-border);
+  background: var(--editor-raised);
+  color: var(--editor-text-secondary);
+  font-size: var(--editor-font-size-min);
+  white-space: nowrap;
+}
+
+.editor-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editor-progress-track {
+  width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.editor-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--editor-primary);
+  transition: width var(--editor-motion) var(--editor-ease);
+}
+
+.editor-progress-text {
+  font-size: var(--editor-font-size-min);
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-action-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--editor-amber);
+  color: #1a1200;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.editor-action-spacer {
+  flex: 1 1 auto;
+}
+
+.editor-zoom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--editor-font-size-min);
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-zoom input[type="range"] {
+  width: 90px;
+  accent-color: var(--editor-primary);
+}
+
+.editor-zoom-value {
+  min-width: 34px;
+  text-align: right;
+}
+
+/* ── Status bar ────────────────────────────────────────────────────────── */
+
+.editor-status-left {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-status-mid {
+  flex: 1 1 auto;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-status-link {
+  color: var(--editor-primary);
+  text-decoration: underline;
+}
+
+.editor-status-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.editor-status-counts {
+  white-space: nowrap;
+}
+
+.editor-bell-wrap {
+  position: relative;
+}
+
+.editor-bell-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--editor-text-secondary);
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-bell-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-bell-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  display: grid;
+  place-items: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--editor-danger);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.editor-help-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--editor-text-secondary);
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-help-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-notif-log {
+  position: absolute;
+  right: 0;
+  bottom: 32px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  width: 340px;
+  max-width: 80vw;
+  max-height: 320px;
+  overflow: hidden;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-panel);
+  background: var(--editor-raised);
+  box-shadow: var(--editor-shadow-menu);
+  color: var(--editor-text);
+}
+
+.editor-notif-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--editor-border);
+  font-size: var(--editor-font-size-min);
+  font-weight: 600;
+}
+
+.editor-notif-log-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--editor-text-secondary);
+  font-size: var(--editor-font-size-min);
+}
+
+.editor-notif-log-clear:hover {
+  color: var(--editor-text);
+}
+
+.editor-notif-log-empty {
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--editor-text-secondary);
+  font-size: var(--editor-font-size-min);
+}
+
+.editor-notif-log-list {
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.editor-notif-log-item {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--editor-radius-control);
+  font-size: var(--editor-font-size-min);
+}
+
+.editor-notif-log-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.editor-notif-log-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.editor-notif-log-title {
+  font-weight: 600;
+  color: var(--editor-text);
+}
+
+.editor-notif-log-message {
+  color: var(--editor-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* ── Splitters ─────────────────────────────────────────────────────────── */
+
+.editor-splitter-v {
+  width: 6px;
+  min-height: 0;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  transition: background-color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-splitter-v:hover,
+.editor-splitter-v:active {
+  background: var(--editor-primary);
+  opacity: 0.6;
+}
+
+.editor-splitter-h {
+  width: 100%;
+  height: 6px;
+  cursor: row-resize;
+  touch-action: none;
+  background: transparent;
+  transition: background-color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-splitter-h:hover,
+.editor-splitter-h:active {
+  background: var(--editor-primary);
+  opacity: 0.6;
+}
+
+/* ── Lines panel title (in the existing toolbar) ───────────────────────── */
+
+.editor-lines-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-text);
+  white-space: nowrap;
+}
+
+/* ── Responsive ────────────────────────────────────────────────────────── */
+
+/* 1024–1279px: the Inspector becomes a fixed right-side drawer over the
+   workspace (positioned against .editor-area-workspace, which is relative). */
+@media (max-width: 1279px) {
+  .editor-leftcol > .editor-inspector {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 30;
+    width: 340px;
+    flex: none;
+    border-left: 1px solid var(--editor-border);
+    border-top: 0;
+    box-shadow: var(--editor-shadow-menu);
+  }
+}
+
+/* Below 1024px: fall back to the stacked layout (the old mobile behaviour).
+   The full <1024px tab layout is Phase 8. */
+@media (max-width: 1023px) {
+  .editor-shell {
+    display: block;
+    height: auto;
+    min-height: 100vh;
+    margin-bottom: 0;
+    overflow: visible;
+  }
+
+  .editor-area-workspace {
+    display: block;
+  }
+
+  .editor-splitter-v {
+    display: none;
+  }
+
+  .editor-leftcol > .editor-inspector {
+    position: static;
+    width: auto;
+    flex: none;
+    border-left: 0;
+    border-top: 1px solid var(--editor-border);
+    box-shadow: none;
+  }
+
+  .editor-area-dock {
+    height: 320px;
+  }
+}
+
+/* ── Phase 4: preview header, transport speed + volumes, inspector fit ── */
+
+/* Preview header — the ONE place for frame ratio / fit / zoom. It drives
+   the same EditorDesign fields (frameRatio, videoFit, videoZoom) that
+   VideoStage's own header used to drive; VideoStage hides its header when
+   the page renders this one (hideHeader). */
+.editor-preview-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 12px 0;
+  min-width: 0;
+}
+
+.editor-preview-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-preview-title-en {
+  color: rgba(255, 255, 255, 0.4);
+  font-size: 12px;
+}
+
+.editor-preview-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.editor-preview-group-label {
+  margin-right: 4px;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-preview-seg {
+  padding: 4px 8px;
+  border: 1px solid var(--editor-border);
+  background: var(--editor-raised);
+  color: var(--editor-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  border-radius: var(--editor-radius-control);
+  white-space: nowrap;
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease),
+    border-color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-preview-seg:hover {
+  color: var(--editor-text);
+}
+
+.editor-preview-seg[aria-pressed="true"] {
+  border-color: rgba(25, 227, 193, 0.4);
+  background: rgba(25, 227, 193, 0.1);
+  color: var(--editor-primary);
+}
+
+.editor-preview-zoom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.editor-preview-zoom-slider {
+  width: 72px;
+  min-width: 0;
+  accent-color: var(--editor-primary);
+}
+
+.editor-preview-zoom-value {
+  min-width: 36px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-preview-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-control);
+  color: var(--editor-text-secondary);
+  transition: background-color var(--editor-motion) var(--editor-ease),
+    color var(--editor-motion) var(--editor-ease);
+}
+
+.editor-preview-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-preview-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Transport bar — speed lives on row 1 with the timecode; the volume
+   groups wrap onto their own row so the bar fits a 400px column (each
+   group takes at least 160px and stacks when narrow). */
+.editor-transport {
+  flex-wrap: wrap;
+}
+
+.editor-transport-speed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-transport-speed select {
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-control);
+  background: var(--editor-raised);
+  color: var(--editor-text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.editor-transport-speed select:disabled {
+  opacity: 0.5;
+}
+
+.editor-transport-volumes {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding-top: 6px;
+  border-top: 1px solid var(--editor-border);
+}
+
+.editor-transport-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 160px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-transport-volume-mute {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+}
+
+.editor-transport-volume-label {
+  white-space: nowrap;
+}
+
+.editor-transport-volume-slider {
+  flex: 1 1 auto;
+  min-width: 48px;
+  accent-color: var(--editor-primary);
+}
+
+.editor-transport-volume-slider:disabled {
+  opacity: 0.3;
+}
+
+.editor-transport-volume-value {
+  min-width: 34px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+}
+
+/* Inspector fit — the Inspector already wraps (flex-wrap rows, truncated
+   speaker line, 2-col refine grid, w-full glossary row); these guards make
+   sure nothing can overflow the 400–560px left column horizontally. */
+.editor-inspector {
+  overflow-x: hidden;
+}
+
+.editor-inspector .panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.editor-inspector select,
+.editor-inspector input,
+.editor-inspector textarea {
+  max-width: 100%;
+}
+
+/* ── Phase 5: lines panel header + toolbar + bulk bar + scrolling list ── */
+
+/* The lines list is the ONLY scroller in the center column: the panel
+   fills the workspace height (the grid row is minmax(0, 1fr) and the
+   center column is a flex column with min-height 0) and the list takes
+   the remaining space. The old max-h-[75vh] cap is gone — the panel no
+   longer stops short of the workspace. The table's sticky thead sticks
+   inside this scroller. */
+.editor-lines-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+/* Toolbar row under the panel header: search + speaker filter + issues
+   toggle + Inspector toggle + the hint. Same controls as the old toolbar
+   row; the filtered/total count now lives in the PanelHeader above it
+   (one place for that number). */
+.editor-lines-toolbar {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--editor-border);
+  padding: 8px 12px;
+}
+
+.editor-lines-hint {
+  line-height: 1.6;
+}
+
+/* Bulk bar: appears above the list while >= 1 line is bulk-checked.
+   Raised background so it reads as a mode change, not a new panel. */
+.editor-bulk-bar {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  border-bottom: 1px solid var(--editor-border);
+  background: var(--editor-raised);
+  padding: 8px 12px;
+}
+
+.editor-bulk-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-primary);
+  white-space: nowrap;
+}
+
+.editor-bulk-note {
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* ── Phase 6: virtualized lines list + action-bar bulk controls ──────── */
+
+/* The lines-list wrapper stops scrolling (Phase 6): the virtual scroll
+   container inside SegmentList (.editor-lines-virtual-scroll) is the
+   ONLY scroller in the center column. The wrapper becomes a flex column
+   so the scroller can take the remaining height without percentage
+   heights. This redeclares .editor-lines-list (same class, later in the
+   file, so it wins over the Phase 5 rule that scrolled here). */
+.editor-lines-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding: 10px;
+}
+
+/* The virtual scroll container: SegmentList's root div. It fills the
+   panel and scrolls the windowed table. The sticky thead sticks inside
+   it; overscroll-behavior keeps a hard scroll from chaining into the
+   page behind the editor. */
+.editor-lines-virtual-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Spacer rows above/below the rendered window: they hold the scroll
+   height for the rows that are not mounted. Their height comes from an
+   inline style (the virtualizer's spacer value). */
+.editor-virtual-spacer > td {
+  padding: 0;
+  border: 0;
+}
+
+/* Action bar — "Generate N missing" count badge (the real P2 missing
+   number, next to the Khmer label). */
+.editor-action-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--editor-primary);
+  color: var(--editor-ink);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* Action bar — live bulk-run progress text ("កំពុងបង្កើតសំឡេង 12/48…").
+   Real done/total from the running sequential run — never an estimate.
+   It truncates instead of pushing the zoom slider out of the bar. */
+.editor-action-bulk-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--editor-font-size-min);
+  color: var(--editor-primary);
+}
+
+/* Action bar — Recap shortcut tag: the small "→ Verify" next to the
+   Recap label, so the button reads as a shortcut to Verify at a glance
+   (the tooltip says the same). */
+.editor-action-recap-tag {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+/* ── Phase 7: timeline overview (minimap) + shared zoom ──────────────── */
+
+/* Overview strip — sits in the dock, above the Timeline. Header row
+   (Khmer title + real counts) over the track. The track is the full
+   project duration: every segment is a block coloured by its speaker
+   colour, so the strip is a true map of the movie, not decoration. The
+   strip is a flex child of the dock's timeline column, so the Timeline
+   below it shrinks to fit — the dock height does not change. */
+.editor-timeline-overview {
+  flex-shrink: 0;
+  padding: 8px 12px 0;
+}
+
+.editor-overview-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+
+.editor-overview-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-text);
+  white-space: nowrap;
+}
+
+.editor-overview-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-overview-visible {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--editor-primary);
+  white-space: nowrap;
+}
+
+/* The track: click anywhere to seek; the window rectangle inside it is
+   dragged to scroll the Timeline. Focusable (role="slider") with arrow
+   keys seeking 10s, like J/L. */
+.editor-overview-track {
+  position: relative;
+  height: 30px;
+  overflow: hidden;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-control);
+  background: var(--editor-raised);
+  cursor: pointer;
+}
+
+.editor-overview-track:focus-visible {
+  outline: 2px solid var(--editor-primary);
+  outline-offset: 1px;
+}
+
+.editor-overview-block {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 1px;
+  opacity: 0.75;
+}
+
+.editor-overview-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+}
+
+/* Playhead — the same red as the Timeline playhead, so the two agree. */
+.editor-overview-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.8);
+  pointer-events: none;
+}
+
+/* Visible window — the part of the movie the Timeline is showing now.
+   Drag it to scroll the Timeline; its position comes from the Timeline's
+   own viewport reports, never from a guess. */
+.editor-overview-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border: 1px solid var(--editor-primary);
+  border-radius: 2px;
+  background: rgba(25, 227, 193, 0.08);
+  cursor: grab;
+}
+
+.editor-overview-window:active {
+  cursor: grabbing;
+}
+
+/* ── Phase 8: toasts finished, honest states, mobile tabs, accessibility ── */
+
+/* Focus is always visible inside the shell (the global :focus-visible
+   rule in globals.css already outlines in emerald; the shell uses the
+   primary teal so focus matches the editor tokens). */
+.editor-shell :focus-visible {
+  outline: 2px solid var(--editor-primary);
+  outline-offset: 2px;
+}
+
+/* ── Status bar: the real busy state ───────────────────────────────────── */
+
+.editor-status-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--editor-primary);
+  white-space: nowrap;
+  font-size: var(--editor-font-size-min);
+}
+
+/* ── Notification log: time / kind / actions ───────────────────────────── */
+
+.editor-notif-log-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.editor-notif-log-close {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-notif-log-close:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-notif-log-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.editor-notif-log-kind {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--editor-text-secondary);
+}
+
+.editor-notif-log-time {
+  font-size: 11px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-notif-log-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.editor-notif-log-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--editor-border);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--editor-text);
+  background: transparent;
+}
+
+.editor-notif-log-action-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+/* ── Shortcuts sheet ───────────────────────────────────────────────────── */
+
+.editor-shortcuts-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.editor-shortcuts-sheet {
+  width: min(92vw, 440px);
+  max-height: min(80vh, 560px);
+  overflow-y: auto;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-panel);
+  background: var(--editor-panel);
+  box-shadow: var(--editor-shadow-menu);
+  color: var(--editor-text);
+}
+
+.editor-shortcuts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--editor-border);
+}
+
+.editor-shortcuts-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.editor-shortcuts-close {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-shortcuts-close:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--editor-text);
+}
+
+.editor-shortcuts-list {
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+}
+
+.editor-shortcuts-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px;
+  border-radius: var(--editor-radius-control);
+}
+
+.editor-shortcuts-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.editor-shortcuts-keys {
+  flex-shrink: 0;
+  min-width: 88px;
+  text-align: center;
+  border: 1px solid var(--editor-border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--editor-raised);
+  padding: 3px 8px;
+  font-family: var(--editor-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--editor-text);
+}
+
+.editor-shortcuts-label {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.editor-shortcuts-hint {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-shortcuts-note {
+  margin: 0;
+  padding: 4px 16px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--editor-text-secondary);
+}
+
+/* ── Mobile tabs (<1024px) ──────────────────────────────────────────────── */
+/* The tab bar is display:none on desktop, so it adds no grid row to the
+   desktop shell. Below 1024px it replaces the Phase 2 stacked fallback:
+   the shell becomes a column (top bar, tab bar, ONE panel, action bar,
+   status bar) and data-mobile-tab on the shell root picks the panel. The
+   rules below come AFTER the Phase 2 responsive block, so at equal
+   specificity they win; the visibility rules use the data-mobile-tab
+   attribute for extra specificity. */
+
+.editor-mobile-tabs {
+  display: none;
+}
+
+@media (max-width: 1023px) {
+  .editor-mobile-tabs {
+    display: flex;
+    flex-shrink: 0;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--editor-border);
+    background: var(--editor-panel);
+  }
+
+  .editor-mobile-tab {
+    display: inline-flex;
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    border: 1px solid transparent;
+    border-radius: var(--editor-radius-control);
+    background: transparent;
+    color: var(--editor-text-secondary);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .editor-mobile-tab-active {
+    border-color: var(--editor-border);
+    background: var(--editor-raised);
+    color: var(--editor-text);
+  }
+
+  .editor-mobile-tab-badge {
+    display: grid;
+    place-items: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--editor-primary);
+    color: #04211b;
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .editor-shell {
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - 64px - 2rem);
+    min-height: 0;
+    margin-bottom: -6rem;
+    overflow: hidden;
+  }
+
+  .editor-area-workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .editor-splitter-v,
+  .editor-dock-resize {
+    display: none;
+  }
+
+  .editor-leftcol,
+  .editor-centercol {
+    flex: 1;
+    min-width: 0;
+    border-right: 0;
+  }
+
+  .editor-area-dock {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+  }
+
+  /* One panel per tab — driven by data-mobile-tab on the shell root. */
+  .editor-shell[data-mobile-tab="preview"] .editor-centercol,
+  .editor-shell[data-mobile-tab="preview"] .editor-area-dock,
+  .editor-shell[data-mobile-tab="lines"] .editor-leftcol,
+  .editor-shell[data-mobile-tab="lines"] .editor-area-dock,
+  .editor-shell[data-mobile-tab="inspector"] .editor-centercol,
+  .editor-shell[data-mobile-tab="inspector"] .editor-area-dock,
+  .editor-shell[data-mobile-tab="timeline"] .editor-area-workspace {
+    display: none;
+  }
+
+  /* Preview tab hides the Inspector (it lives in the left column);
+     Inspector tab hides everything in the left column except it. */
+  .editor-shell[data-mobile-tab="preview"] .editor-leftcol > .editor-inspector,
+  .editor-shell[data-mobile-tab="inspector"] .editor-leftcol > :not(.editor-inspector) {
+    display: none;
+  }
+
+  .editor-shell[data-mobile-tab="inspector"] .editor-leftcol > .editor-inspector {
+    position: static;
+    flex: 1;
+    width: auto;
+    min-height: 0;
+    border-left: 0;
+    border-top: 0;
+    box-shadow: none;
+  }
+
+  .editor-area-actionbar {
+    flex-shrink: 0;
+    overflow-x: auto;
+  }
+
+  .editor-area-statusbar {
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    row-gap: 2px;
+    height: auto;
+    min-height: 28px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    overflow: visible;
+  }
+}
+
+/* ── Phase 9: performance pass + log details inline ─────────────────── */
+
+/* Notification log — the details text itself, inline (Phase 9): the log
+   used to offer details copy-only. Long details (error text, model
+   names) wrap and clamp to 3 lines instead of stretching the log; the
+   copy button stays, for pasting the full text elsewhere. */
+.editor-notif-log-details {
+  display: block;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--editor-text-secondary);
+  /* Clamp (the block display above is the fallback where -webkit-box is
+     not supported — the text still shows, just unclamped). */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+

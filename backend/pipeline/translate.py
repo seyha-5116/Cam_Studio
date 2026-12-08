@@ -2,25 +2,36 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 
 import config
 from db import (
+    add_flag,
+    completed_translate_batch_indices,
     get_glossary,
     get_segments,
     get_settings,
     get_speakers,
+    refresh_project_counts,
+    save_translate_batch,
     set_glossary,
     update_segment,
 )
 from pipeline.base import Reporter, clean_foreign_script, simulate
 from pipeline.demo_data import SCRIPT
-from providers import llm
+from providers import llm, provider_registry
 
 BATCH = config.LLM_BATCH_SIZE
-CONTEXT = 3
+# P1: batches of 30-60 sentences, with the previous 3-5 lines as context.
+# The batch size is read from settings (llm_batch_size, clamped 30-60)
+# at run time; CONTEXT=5 is the context window on each side.
+CONTEXT = 5
+# Prompt version: part of every batch checkpoint hash, so a prompt change
+# invalidates old checkpoints instead of reusing stale translations.
+PROMPT_VERSION = "p1-v1"
 LOGGER = logging.getLogger(__name__)
 KHMER_RE = re.compile(r"[\u1780-\u17ff]")
 FOREIGN_SCRIPT_RE = re.compile(r"[\u0e00-\u0eff\u0980-\u09ff\u1200-\u137f\u3400-\u9fff]")
@@ -74,6 +85,14 @@ GLOSSARY_SYSTEM = (
     "{\"terms\": [{\"term\": \"中文\", \"translation\": \"ខ្មែរ\"}]}. "
     "Use correct Khmer spelling. Maximum 40 entries."
 )
+
+
+def _missing_translation_reason(idx: int) -> str:
+    """Khmer flag reason for a line that could not be translated."""
+    return (
+        f"ការបកប្រែបរាជ័យនៅប្រយោគ {idx + 1}។ "
+        "សូមពិនិត្យ AI provider ឬព្យាយាមម្តងទៀត។"
+    )
 
 
 def _valid_map(data, segments) -> dict[int, str] | None:
@@ -151,12 +170,40 @@ def get_glossary_for(segments) -> list[dict[str, str]]:
     return get_glossary(segments[0]["project_id"])
 
 
+def _batch_size(settings: dict) -> int:
+    """Translate batch size from settings, clamped to 30-60 (P1)."""
+    try:
+        size = int(settings.get("llm_batch_size") or BATCH)
+    except (TypeError, ValueError):
+        size = BATCH
+    return max(30, min(60, size))
+
+
+def _batch_source_hash(
+    batch: list[dict], *, provider: str, model: str
+) -> str:
+    """Hash of source text + provider + model + prompt version (P1).
+
+    A checkpoint only counts as done when this hash still matches, so a
+    changed prompt, provider, or model re-translates instead of reusing
+    stale text."""
+    raw = "\x1f".join(
+        [provider, model, PROMPT_VERSION]
+        + [f"{seg['idx']}:{(seg.get('text_zh') or '').strip()}" for seg in batch]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _prompt(project, segments, speakers, glossary, target_ids) -> str:
     by_id = {s["id"]: s for s in speakers}
     gloss = "\n".join(f"{g['term']} => {g['translation']}" for g in glossary)
     lines = []
+    window_speakers: list[str] = []
     for seg in segments:
         speaker = by_id.get(seg.get("speaker_id") or "", {})
+        label = speaker.get("label") or "unknown"
+        if label not in window_speakers:
+            window_speakers.append(label)
         lines.append(
             json.dumps(
                 {
@@ -167,7 +214,7 @@ def _prompt(project, segments, speakers, glossary, target_ids) -> str:
                         max(0.25, float(seg.get("end", 0)) - float(seg.get("start", 0))),
                         1,
                     ),
-                    "speaker": speaker.get("label") or "unknown",
+                    "speaker": label,
                     "gender": speaker.get("gender") or "unknown",
                     "age": speaker.get("age_group") or "adult",
                 },
@@ -175,8 +222,16 @@ def _prompt(project, segments, speakers, glossary, target_ids) -> str:
             )
         )
     genre = STYLE_HINT.get(project.get("style") or "drama", "natural everyday conversation")
+    # P1 context: scene summary (genre + who is speaking in this window)
+    # travels with every batch so a batch never translates blind.
+    scene = (
+        f"Scene: {genre} ({project.get('style') or 'drama'}). "
+        f"Speakers in this window: {', '.join(window_speakers) or 'unknown'}. "
+        "Keep each speaker's way of speaking consistent across the scene."
+    )
     return (
         f"Genre: {genre}\n"
+        + scene + "\n"
         + ("Glossary (use exactly):\n" + gloss + "\n\n" if gloss else "")
         + "Lines:\n"
         + "\n".join(lines)
@@ -243,8 +298,15 @@ async def _translate_targets(
     report: Reporter | None = None,
     done: int = 0,
     total: int = 1,
+    _flag_missing: bool = True,
 ) -> dict[int, str]:
-    """Repair only invalid lines, with nearby transcript lines as context."""
+    """Repair only invalid lines, with nearby transcript lines as context.
+
+    Lines still missing after every retry are flagged ``missing_translation``
+    (and skipped) instead of raising: one untranslatable line must not abort
+    the whole Translate stage. ``_flag_missing`` is False for the recursive
+    split calls so the outermost call flags each missing line exactly once.
+    """
     if not targets:
         return {}
     positions = {seg["idx"]: i for i, seg in enumerate(segments)}
@@ -284,16 +346,24 @@ async def _translate_targets(
         midpoint = len(missing) // 2
         left = await _translate_targets(
             project, segments, missing[:midpoint], speakers, glossary, settings,
-            report=report, done=done, total=total,
+            report=report, done=done, total=total, _flag_missing=False,
         )
         mapping.update(left)
         missing = [seg for seg in missing if seg["idx"] not in mapping]
         if missing:
             right = await _translate_targets(
                 project, segments, missing, speakers, glossary, settings,
-                report=report, done=done, total=total,
+                report=report, done=done, total=total, _flag_missing=False,
             )
             mapping.update(right)
+            # Re-check after the right split: without this, lines the right
+            # split recovered stay in the stale `missing` list and are then
+            # flagged missing_translation (in the original code the stage
+            # even raised naming one of them) even though their translation
+            # is already in `mapping`. This is what named sentence #2946:
+            # the line had been recovered by the split, but the stale list
+            # still reported it missing.
+            missing = [seg for seg in missing if seg["idx"] not in mapping]
     if missing:
         # Some model replies omit an id or wrap a single short line in prose,
         # even after the surrounding batch has been split down to one item.
@@ -374,10 +444,23 @@ async def _translate_targets(
                 mapping.update(recovered)
                 missing = [item for item in missing if item["idx"] not in mapping]
     if missing:
-        raise RuntimeError(
-            f"ការបកប្រែបរាជ័យនៅប្រយោគ {missing[0]['idx'] + 1}។ "
-            "សូមពិនិត្យ AI provider ឬព្យាយាមម្តងទៀត។"
-        )
+        # Skip-and-flag, like TTS: flag every line that is still missing
+        # after all retries and continue with the rest, instead of aborting
+        # the whole Translate stage for one bad line.
+        if _flag_missing:
+            for seg in missing:
+                add_flag(
+                    seg["id"],
+                    project["id"],
+                    "missing_translation",
+                    _missing_translation_reason(seg["idx"]),
+                )
+            LOGGER.warning(
+                "Translation: %d line(s) still missing after retries; "
+                "flagged missing_translation: %s",
+                len(missing),
+                [seg["idx"] + 1 for seg in missing],
+            )
     return mapping
 
 
@@ -492,29 +575,63 @@ async def run(project: dict, report: Reporter) -> None:
     # avoids asking Gemini to regenerate good lines in every affected batch.
     # Only representatives are sent; duplicates copy the representative's
     # translation when its batch completes (see the as_completed loop).
-    window_size = BATCH * 8
+    batch_size = _batch_size(settings)
+    provider_name = str(settings.get("llm_provider") or "gemini").lower()
+    model_name = provider_registry.model_for(provider_name, settings)
+    window_size = batch_size * 8
     grouped: dict[int, list[dict]] = {}
     for seg in representatives:
         group = positions[seg["idx"]] // window_size
         grouped.setdefault(group, []).append(seg)
-    pending = [
-        batch
-        for targets in grouped.values()
-        for start in range(0, len(targets), BATCH)
-        if (batch := targets[start : start + BATCH])
-    ]
+    all_batches: list[tuple[int, list[dict]]] = []
+    for targets in grouped.values():
+        for start in range(0, len(targets), batch_size):
+            batch = targets[start : start + batch_size]
+            if batch:
+                # Positional index (segment position // batch size), NOT
+                # the running number of this run's batches: a resume that
+                # only re-queues later batches must address the same
+                # checkpoint rows as the run that was killed.
+                batch_index = positions[batch[0]["idx"]] // batch_size
+                all_batches.append((batch_index, batch))
+    # P2: batches already checkpointed as done (hash still matches) are
+    # skipped without calling the provider again — this is what makes a
+    # kill-mid-translation + resume cheap. A checkpoint only counts when
+    # every target line already holds a valid Khmer draft.
+    batch_hashes = {
+        idx: _batch_source_hash(batch, provider=provider_name, model=model_name)
+        for idx, batch in all_batches
+    }
+    checkpointed = completed_translate_batch_indices(pid, source_hashes=batch_hashes)
+    pending: list[tuple[int, list[dict]]] = []
+    skipped_batches = 0
+    for idx, batch in all_batches:
+        if idx in checkpointed and all(
+            _valid_map(
+                {"segments": {str(seg["idx"]): clean_foreign_script(seg.get("text_km_draft"))}},
+                [seg],
+            )
+            is not None
+            for seg in batch
+        ):
+            skipped_batches += 1
+            done += len(batch) + sum(len(dup_map.get(seg["idx"], [])) for seg in batch)
+            continue
+        pending.append((idx, batch))
 
     LOGGER.warning(
         "Translation project %s: %d/%d lines cached; %d targeted AI batches remain "
-        "(%d duplicate lines reuse a representative translation)",
+        "(%d duplicate lines reuse a representative translation; "
+        "%d batches skipped from checkpoints)",
         pid,
         done,
         total,
         len(pending),
         sum(len(dups) for dups in dup_map.values()),
+        skipped_batches,
     )
 
-    async def translate_targets(targets: list[dict]):
+    async def translate_targets(batch_index: int, targets: list[dict]):
         async with semaphore:
             async def report_batch_progress(
                 pct: float,
@@ -540,13 +657,28 @@ async def run(project: dict, report: Reporter) -> None:
                 project, segments, targets, speakers, glossary, settings,
                 report=report_batch_progress, done=done, total=total,
             )
-        return targets, mapping
+        return batch_index, targets, mapping
 
-    tasks = [asyncio.create_task(translate_targets(targets)) for targets in pending]
+    tasks = [
+        asyncio.create_task(translate_targets(idx, targets)) for idx, targets in pending
+    ]
     try:
         for task in asyncio.as_completed(tasks):
-            batch, mapping = await task
+            batch_index, batch, mapping = await task
             for seg in batch:
+                if seg["idx"] not in mapping:
+                    # This representative stayed untranslatable and was
+                    # already flagged missing_translation by
+                    # _translate_targets; its duplicates share its fate and
+                    # get the same flag so they are not silently left blank.
+                    for dup in dup_map.get(seg["idx"], []):
+                        add_flag(
+                            dup["id"],
+                            pid,
+                            "missing_translation",
+                            _missing_translation_reason(dup["idx"]),
+                        )
+                    continue
                 text = mapping[seg["idx"]]
                 if text != (seg.get("text_km_draft") or ""):
                     update_segment(seg["id"], text_km_draft=text)
@@ -558,6 +690,20 @@ async def run(project: dict, report: Reporter) -> None:
                         dup["text_km_draft"] = text
             done += len(batch) + sum(
                 len(dup_map.get(seg["idx"], [])) for seg in batch
+            )
+            # P1/P2: checkpoint AFTER the batch's translations are in the
+            # DB, never before — a crash between the two would otherwise
+            # mark untranslated lines as done.
+            save_translate_batch(
+                pid,
+                batch_index,
+                start_idx=batch[0]["idx"],
+                end_idx=batch[-1]["idx"],
+                segment_count=len(batch),
+                source_hash=batch_hashes[batch_index],
+                provider=provider_name,
+                model=model_name,
+                prompt_version=PROMPT_VERSION,
             )
             await report(
                 8 + done / total * 92,
@@ -571,4 +717,9 @@ async def run(project: dict, report: Reporter) -> None:
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+    # P5: translated counts are persisted before the stage reports done.
+    try:
+        refresh_project_counts(pid)
+    except Exception:
+        LOGGER.warning("Could not refresh project counts for %s", pid, exc_info=True)
     await report(100)

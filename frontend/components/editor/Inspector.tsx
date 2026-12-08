@@ -37,6 +37,7 @@ export function Inspector({
   glossaryCount,
   onOpenGlossary,
   projectId,
+  onSelectFirst,
 }: {
   segment: Segment | null;
   speakers: Speaker[];
@@ -51,6 +52,8 @@ export function Inspector({
   glossaryCount: number;
   onOpenGlossary: () => void;
   projectId: string;
+  /** Select the first line (Phase 8): the no-line-selected empty state offers it. */
+  onSelectFirst?: () => void;
 }) {
   const { toast } = useToast();
   const speaker = speakers.find((spk) => spk.id === segment?.speaker_id);
@@ -93,9 +96,26 @@ export function Inspector({
         <p className="mt-1 max-w-[220px] font-khmer text-xs leading-relaxed text-white/60">
           ចុចលើប្រយោគក្នុងបញ្ជី ឬ timeline ដើម្បីកែសម្រួលលម្អិត។
         </p>
+        {onSelectFirst ? (
+          <button
+            type="button"
+            onClick={onSelectFirst}
+            className="btn btn-primary btn-sm mt-4"
+            title="ជ្រើសប្រយោគដំបូង (Select first line)"
+          >
+            ជ្រើសប្រយោគដំបូង
+          </button>
+        ) : null}
       </div>
     );
   }
+
+  // F27: map the real TTS statuses instead of collapsing everything
+  // non-"ready" into "Pending" — a failed generation used to look like
+  // it was still waiting.
+  const ttsFailed = segment.tts_status === "failed" || segment.tts_status === "error";
+  const ttsLabel =
+    segment.tts_status === "ready" ? "Ready" : ttsFailed ? "Failed" : "Pending";
 
   return (
     <div className="panel overflow-hidden xl:sticky xl:top-24">
@@ -308,11 +328,27 @@ export function Inspector({
         </button>
 
         <div className="grid grid-cols-2 gap-2">
-          <div className="rounded-xl border border-white/[0.06] bg-black/20 px-2.5 py-2">
+          <div
+            className={cn(
+              "rounded-xl border px-2.5 py-2",
+              ttsFailed
+                ? "border-rose-400/25 bg-rose-400/[0.06]"
+                : "border-white/[0.06] bg-black/20"
+            )}
+          >
             <div className="text-xs uppercase tracking-[0.14em] text-white/60">TTS</div>
-            <div className="mt-1 flex items-center gap-1 text-xs text-white/60">
-              <CheckCircle2 size={12} className="text-emerald-400" />
-              {segment.tts_status === "ready" ? "Ready" : "Pending"}
+            <div
+              className={cn(
+                "mt-1 flex items-center gap-1 text-xs",
+                ttsFailed ? "text-rose-300" : "text-white/60"
+              )}
+              title={ttsFailed ? "ការបង្កើតសំឡេងបានបរាជ័យ — សូមចុច TTS ឡើងវិញ" : undefined}
+            >
+              <CheckCircle2
+                size={12}
+                className={ttsFailed ? "text-rose-400" : "text-emerald-400"}
+              />
+              {ttsLabel}
             </div>
           </div>
           <div className="rounded-xl border border-white/[0.06] bg-black/20 px-2.5 py-2">

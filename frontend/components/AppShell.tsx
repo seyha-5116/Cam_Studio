@@ -350,7 +350,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span className="font-khmer">បង្កើត</span>
               </Link>
               <div className="grid h-9 w-9 place-items-center rounded-full border border-white/10 bg-gradient-to-br from-emerald-400/20 to-cyan-400/10 text-[11px] font-semibold text-emerald-300">
-                KD
+                CD
               </div>
             </div>
           </div>

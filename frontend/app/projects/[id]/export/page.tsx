@@ -23,12 +23,13 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { PageHeader } from "@/components/PageHeader";
+import { CopyrightRiskCheck } from "@/components/CopyrightRiskCheck";
 import { StepRail } from "@/components/StepRail";
 import { EmptyState } from "@/components/EmptyState";
 import { SaveToComputer } from "@/components/SaveToComputer";
 import { useToast } from "@/components/ToastProvider";
 import { api, assetUrl } from "@/lib/api";
-import type { ExportResult, Health, ProjectPayload } from "@/lib/types";
+import type { CopyrightCheck, ExportResult, Health, ProjectPayload } from "@/lib/types";
 import { cn, formatBytes, formatTime } from "@/lib/utils";
 import { readEditorDesign, saveEditorDesign } from "@/lib/editorDesign";
 
@@ -43,6 +44,13 @@ const KIND_ICON: Record<string, React.ElementType> = {
   video: Film,
   subtitle: FileText,
 };
+
+// F4: the export-job poll used to run forever on a stuck job. It now
+// stops after 30 minutes with a Khmer "taking too long" toast, and the
+// user can cancel it from the progress area below.
+const EXPORT_TIMEOUT_MS = 30 * 60 * 1000;
+const EXPORT_CANCELLED = "EXPORT_CANCELLED";
+const EXPORT_TIMEOUT = "EXPORT_TIMEOUT";
 
 // Auto-fix report returned by the backend export job: what was found,
 // what the AI fixed on its own, and what still needs the user.
@@ -121,6 +129,11 @@ export default function ExportPage() {
   const [volume, setVolume] = useState(12);
   const [exporting, setExporting] = useState(false);
   const [exportPhase, setExportPhase] = useState("");
+  // F5: real elapsed time for the export progress area (no fake bar).
+  const [exportElapsed, setExportElapsed] = useState(0);
+  const exportStartedAtRef = useRef(0);
+  // F4: cancel flag checked by the polling loop.
+  const cancelExportRef = useRef(false);
   const [autoFix, setAutoFix] = useState(true);
   const [exportAnyway, setExportAnyway] = useState(false);
   const [autofixReport, setAutofixReport] = useState<AutofixReport | null>(null);
@@ -137,6 +150,12 @@ export default function ExportPage() {
     flags?: Array<{ segment_id: number; kind: string; reason?: string }>;
   } | null>(null);
   const [deleteAfterDownload, setDeleteAfterDownload] = useState(true);
+  // Phase 1 — Copyright Risk Check: loaded on page load and on every
+  // readiness check. Never auto-ticked, never hard-blocks export.
+  const [copyrightCheck, setCopyrightCheck] = useState<CopyrightCheck | null>(null);
+  const [copyrightLoading, setCopyrightLoading] = useState(false);
+  const [copyrightError, setCopyrightError] = useState<string | null>(null);
+  const [copyrightAcknowledged, setCopyrightAcknowledged] = useState(false);
 
   // The API client formats a bare HTTP failure as "មានបញ្ហា (500)" and drops
   // the server's message. Read the server's Khmer `detail` back out of the
@@ -187,10 +206,12 @@ export default function ExportPage() {
       api.health().catch(() => null),
       api.coverage(id).catch(() => null),
       api.settings().catch(() => null),
+      api.copyrightCheck(id).catch(() => null),
     ])
-      .then(([data, healthData, coverageData, settingsData]) => {
+      .then(([data, healthData, coverageData, settingsData, copyrightData]) => {
         if (!alive) return;
         setPayload(data);
+        setCopyrightCheck(copyrightData);
         setPlacement(readEditorDesign(id).captionPosition);
         setHealth(healthData);
         setCoverage(coverageData);
@@ -246,11 +267,16 @@ export default function ExportPage() {
     [payload]
   );
 
+  // F6: keep refreshing while the tab is visible until the missing-audio
+  // count hits 0 (that stops this effect), with backoff 5s → 10s → 20s →
+  // 30s cap. The old loop stopped after 12 attempts (~60s), so if TTS
+  // finished later the warning stayed stale.
   useEffect(() => {
     if (!id || missingAudioCount === 0) return;
     let alive = true;
-    let attempts = 0;
-    const refresh = async () => {
+    let delay = 5000;
+    let timer: number | undefined;
+    const fetchLatest = async () => {
       try {
         const latest = await api.getProject(id);
         if (alive) setPayload(latest);
@@ -258,23 +284,36 @@ export default function ExportPage() {
         // Keep the current warning visible if the backend is temporarily unavailable.
       }
     };
-    const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+    const schedule = () => {
+      timer = window.setTimeout(async () => {
+        await fetchLatest();
+        if (!alive) return;
+        delay = Math.min(30000, delay * 2);
+        schedule();
+      }, delay);
     };
-    const timer = window.setInterval(() => {
-      attempts += 1;
-      if (attempts >= 12) window.clearInterval(timer);
-      void refresh();
-    }, 5000);
+    schedule();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void fetchLatest();
+    };
     window.addEventListener("focus", refreshWhenVisible);
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      if (timer) window.clearTimeout(timer);
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, [id, missingAudioCount]);
+
+  // F5: tick the real elapsed time while an export is running.
+  useEffect(() => {
+    if (!exporting) return;
+    const timer = window.setInterval(() => {
+      setExportElapsed(Math.floor((Date.now() - exportStartedAtRef.current) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [exporting]);
 
   const regionBox = region || ([0.05, 0.82, 0.9, 0.12] as const);
 
@@ -309,12 +348,38 @@ export default function ExportPage() {
     dragRef.current = null;
   };
 
+  const loadCopyrightCheck = async () => {
+    if (!id) return;
+    setCopyrightLoading(true);
+    setCopyrightError(null);
+    try {
+      const result = await api.copyrightCheck(id);
+      setCopyrightCheck(result);
+      // A fresh assessment always needs a fresh acknowledgement.
+      setCopyrightAcknowledged(false);
+    } catch (err) {
+      setCopyrightError(serverErrorText(err, "ពិនិត្យហានិភ័យរក្សាសិទ្ធិមិនបានសម្រេច"));
+    } finally {
+      setCopyrightLoading(false);
+    }
+  };
+
+  // High risk + a video export (MP4, or a bundle that includes the
+  // original video) needs the user's explicit acknowledgement first.
+  // A subtitles-only bundle (SRT/VTT + Khmer audio, no original video)
+  // does not need it. Export is never hard-blocked by this check.
+  const needsCopyrightAck = Boolean(
+    copyrightCheck?.risk_level === "high" && (format === "mp4" || includeSource)
+  );
+  const copyrightBlocked = needsCopyrightAck && !copyrightAcknowledged;
+
   const checkExportReadiness = async () => {
     if (!id || checkingReady) return;
     setCheckingReady(true);
     try {
       const current = await api.coverage(id);
       setCoverage(current);
+      await loadCopyrightCheck();
       if (current.blocking) {
         toast("info", `នៅសល់ ${current.translation_issues} ប្រយោគត្រូវពិនិត្យ`, "ការនាំចេញមិនទាន់រួចរាល់");
       } else {
@@ -376,9 +441,26 @@ export default function ExportPage() {
     }
   };
 
+  const cancelExport = () => {
+    // F4: stops the polling loop at the next check (the backend job is
+    // left alone — it finishes on its own; this only stops waiting).
+    cancelExportRef.current = true;
+  };
+
   const runExport = async () => {
     if (!payload) return;
+    if (copyrightBlocked) {
+      toast(
+        "info",
+        "សូមធីកបញ្ជាក់ថាអ្នកយល់ពីហានិភ័យរក្សាសិទ្ធិ មុនពេលនាំចេញវីដេអូនេះ។",
+        "ត្រូវការការបញ្ជាក់"
+      );
+      return;
+    }
     const design = readEditorDesign(id);
+    cancelExportRef.current = false;
+    exportStartedAtRef.current = Date.now();
+    setExportElapsed(0);
     setExporting(true);
     setExportPhase("កំពុងរៀបចំការនាំចេញ");
     setResult(null);
@@ -443,10 +525,16 @@ export default function ExportPage() {
         video_zoom: design.videoZoom,
       };
       const started = await api.startExport(payload.project.id, options);
+      const pollStartedAt = Date.now();
       let data: ExportResult | null = null;
       let failures = 0;
       while (!data) {
         await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        // F4: user cancel, then overall timeout (30 minutes).
+        if (cancelExportRef.current) throw new Error(EXPORT_CANCELLED);
+        if (Date.now() - pollStartedAt > EXPORT_TIMEOUT_MS) {
+          throw new Error(EXPORT_TIMEOUT);
+        }
         let job;
         try {
           job = await api.exportJob(payload.project.id, started.job_id);
@@ -474,7 +562,17 @@ export default function ExportPage() {
       if (data.warning) toast("info", data.warning, "នាំចេញបានជោគជ័យ");
       else toast("success", "បានបង្កើតឯកសារនាំចេញ", "ជោគជ័យ");
     } catch (err) {
-      toast("error", serverErrorText(err, "នាំចេញមិនបានសម្រេច"));
+      if (err instanceof Error && err.message === EXPORT_CANCELLED) {
+        toast("info", "បានបោះបង់ការនាំចេញ", "បានបោះបង់");
+      } else if (err instanceof Error && err.message === EXPORT_TIMEOUT) {
+        toast(
+          "error",
+          "ការនាំចេញចំណាយពេលយូរពេក (លើស 30 នាទី) ហើយត្រូវបានបញ្ឈប់។ សូមពិនិត្យ backend terminal រួចសាកម្តងទៀត។",
+          "នាំចេញយូរពេក"
+        );
+      } else {
+        toast("error", serverErrorText(err, "នាំចេញមិនបានសម្រេច"));
+      }
     } finally {
       setExporting(false);
       setExportPhase("");
@@ -551,11 +649,13 @@ export default function ExportPage() {
             </Link>
             <button
               onClick={runExport}
-              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete))}
+              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete)) || copyrightBlocked}
               title={
-                !autoFix && (missingAudioCount > 0 || incomplete)
-                  ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
-                  : ""
+                copyrightBlocked
+                  ? "ហានិភ័យរក្សាសិទ្ធិខ្ពស់ — សូមធីកបញ្ជាក់ខាងក្រោម មុនពេលនាំចេញវីដេអូ"
+                  : !autoFix && (missingAudioCount > 0 || incomplete)
+                    ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
+                    : ""
               }
               className="btn btn-primary btn-sm"
             >
@@ -967,13 +1067,39 @@ export default function ExportPage() {
               </div>
             </div>
 
+            {/* Phase 1 — Copyright Risk Check: shown above the export
+                button. High risk never hard-blocks export — the video
+                export button stays disabled only until the user ticks
+                the acknowledgement below. */}
+            <CopyrightRiskCheck
+              check={copyrightCheck}
+              loading={copyrightLoading}
+              error={copyrightError}
+              onRefresh={() => void loadCopyrightCheck()}
+            />
+            {needsCopyrightAck && (
+              <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-rose-400/25 bg-rose-400/[0.06] px-3.5 py-3">
+                <input
+                  type="checkbox"
+                  checked={copyrightAcknowledged}
+                  onChange={(event) => setCopyrightAcknowledged(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-rose-400"
+                />
+                <span className="font-khmer text-[12.5px] leading-relaxed text-rose-100/85">
+                  ខ្ញុំយល់ថាការពិនិត្យនេះមិនអាចធានាថាមិនជាប់រក្សាសិទ្ធិទេ ហើយខ្ញុំទទួលខុសត្រូវលើការផុសវីដេអូនេះ
+                </span>
+              </label>
+            )}
+
             <button
               onClick={runExport}
-              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete))}
+              disabled={exporting || (!autoFix && (missingAudioCount > 0 || incomplete)) || copyrightBlocked}
               title={
-                !autoFix && (missingAudioCount > 0 || incomplete)
-                  ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
-                  : ""
+                copyrightBlocked
+                  ? "ហានិភ័យរក្សាសិទ្ធិខ្ពស់ — សូមធីកបញ្ជាក់ខាងលើ មុនពេលនាំចេញវីដេអូ"
+                  : !autoFix && (missingAudioCount > 0 || incomplete)
+                    ? "សូមបង្កើតសំឡេង និងកែប្រយោគដែលមានបញ្ហាជាមុន ឬបើកជួសជុលស្វ័យប្រវត្តិ"
+                    : ""
               }
               className="btn btn-primary mt-5 w-full"
             >
@@ -990,11 +1116,16 @@ export default function ExportPage() {
               )}
             </button>
             {exporting && (
-              <div className="mt-3">
-                <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
-                  <div className="h-full w-1/2 animate-[shimmer_1.4s_linear_infinite] rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400" style={{ backgroundSize: "200% 100%" }} />
-                </div>
-                <p className="mt-2 font-khmer text-[11px] text-white/45">{exportPhase}</p>
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2.5">
+                <p className="min-w-0 flex-1 font-khmer text-[12px] text-white/60">
+                  {exportPhase || "កំពុងនាំចេញ…"}
+                </p>
+                <span className="shrink-0 text-[11px] tabular-nums text-white/40">
+                  រយៈពេល {formatTime(exportElapsed)}
+                </span>
+                <button type="button" onClick={cancelExport} className="btn btn-ghost btn-sm shrink-0">
+                  <span className="font-khmer">បោះបង់</span>
+                </button>
               </div>
             )}
             {autofixReport &&

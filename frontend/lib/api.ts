@@ -1,5 +1,11 @@
 import type {
   ConnectionTest,
+  CopyrightCheck,
+  ProviderInfo,
+  ProviderTestResult,
+  ProvidersResponse,
+  ResumeResult,
+  RetryStageResult,
   Estimate,
   ExportResult,
   GlossaryEntry,
@@ -42,6 +48,7 @@ export type ExportOptions = {
   original_volume: number;
   include_source: boolean;
   override_coverage?: boolean;
+  auto_fix?: boolean;
   subtitle_placement?: string;
   cover_original?: boolean;
   cover_mode?: string;
@@ -96,8 +103,10 @@ export function assetUrl(path: string | null | undefined): string {
   return `${API_BASE}${path.startsWith("/") ? "" : "/"}${path}`;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, timeoutMs = 60000): Promise<T> {
   let res: Response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
     if (init?.body && !(init.body instanceof FormData) && !headers["Content-Type"] && !headers["content-type"]) {
@@ -107,23 +116,49 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       cache: "no-store",
       ...init,
       headers,
+      signal: init?.signal ?? controller.signal,
     });
-  } catch {
+  } catch (e) {
+    if ((e as Error)?.name === "AbortError") {
+      throw new ApiError(
+        "ការភ្ជាប់ទៅ backend យូរពេក (timeout)។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000 រួចព្យាយាមម្តងទៀត។"
+      );
+    }
     throw new ApiError(
       "មិនអាចភ្ជាប់ទៅ backend បានទេ។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000។"
     );
+  } finally {
+    clearTimeout(timer);
   }
   if (!res.ok) {
     let message = `មានបញ្ហា (${res.status})`;
     let details: unknown;
+    // Clone before parsing: if the body is not JSON, res.json() consumes it
+    // and a second read would fail. The clone lets us fall back to raw text.
+    const textClone = res.clone();
     try {
       const data = await res.json();
-      details = data?.detail;
+      // Keep the whole parsed body so callers reading err.details.detail work.
+      details = data;
       if (typeof data?.detail === "string") message = data.detail;
       else if (data?.detail?.message) message = data.detail.message;
       else if (Array.isArray(data?.detail)) message = data.detail[0]?.msg || message;
+      else if (data?.detail != null) {
+        const raw = JSON.stringify(data.detail);
+        message = `${message} — ${raw.slice(0, 200)}`;
+      }
     } catch {
-      /* ignore */
+      // Not JSON (proxy 500/502 HTML page, crashed backend, empty body):
+      // surface the readable text instead of a bare "(500)".
+      try {
+        const raw = (await textClone.text())
+          .replace(/<[^>]*>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (raw) message = `មានបញ្ហា (${res.status}) — ${raw.slice(0, 200)}`;
+      } catch {
+        /* ignore — keep the bare status message */
+      }
     }
     throw new ApiError(message, res.status, details);
   }
@@ -133,7 +168,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: (storageDrive?: string) =>
-    request<Health>(`/api/health${storageDrive ? `?storage_drive=${encodeURIComponent(storageDrive)}` : ""}`),
+    request<Health>(`/api/health${storageDrive ? `?storage_drive=${encodeURIComponent(storageDrive)}` : ""}`, undefined, 10000),
   storageDrives: () => request<{ drives: StorageDrive[]; recommended: string | null; minimum_free_gb: number }>("/api/storage/drives"),
   storage: (sourceSizeMb?: number | null, duration?: number | null) => {
     const params = new URLSearchParams();
@@ -143,7 +178,7 @@ export const api = {
     return request<StorageInfo>(`/api/storage${query ? `?${query}` : ""}`);
   },
   browseStorage: (path?: string) => request<StorageBrowseResult>(`/api/storage/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`),
-  createStorageFolder: (parent: string, name = "KhmerDubTemp") => request<{ path: string; used_fallback: boolean; message: string }>("/api/storage/create-folder", {
+  createStorageFolder: (parent: string, name = "CamDubTemp") => request<{ path: string; used_fallback: boolean; message: string }>("/api/storage/create-folder", {
     method: "POST", body: JSON.stringify({ parent, name }),
   }),
   cleanupStorage: () => request<{ ok: boolean; cleaned: number; bytes_removed: number; skipped_running: number }>("/api/cleanup", { method: "POST" }),
@@ -151,7 +186,7 @@ export const api = {
   meta: () => request<Meta>("/api/meta"),
 
   listProjects: () => request<{ projects: Project[] }>("/api/projects"),
-  getProject: (id: string) => request<ProjectPayload>(`/api/projects/${id}`),
+  getProject: (id: string) => request<ProjectPayload>(`/api/projects/${id}`, undefined, 15000),
   generateStoryTitle: (id: string) =>
     request<{
       ok: boolean;
@@ -173,7 +208,44 @@ export const api = {
       }
     ),
   resumeProject: (id: string) =>
-    request<{ ok: boolean; status: string }>(`/api/projects/${id}/resume`, { method: "POST" }),
+    request<ResumeResult>(`/api/projects/${id}/resume`, { method: "POST" }),
+  // P6: retry one failed stage only — the rest of the job is untouched.
+  retryStage: (id: string, stage: string) =>
+    request<RetryStageResult>(`/api/projects/${id}/retry-stage`, {
+      method: "POST",
+      body: JSON.stringify({ stage }),
+    }),
+  // P10: GET /api/projects/{id}/logs — plain-text download. request<T>
+  // expects JSON, so this uses fetch directly with the same friendly
+  // error wording (never a bare "(500)").
+  downloadProjectLogs: async (id: string): Promise<Blob> => {
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/api/projects/${id}/logs`, { cache: "no-store" });
+    } catch {
+      throw new ApiError(
+        "មិនអាចភ្ជាប់ទៅ backend បានទេ។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000។"
+      );
+    }
+    if (!res.ok) {
+      throw new ApiError(`មិនអាចទាញយក log បានទេ (${res.status})។ សូមព្យាយាមម្តងទៀត។`, res.status);
+    }
+    return res.blob();
+  },
+  // P9: AI provider list / save / per-provider test.
+  getProviders: () =>
+    request<ProvidersResponse>("/api/settings/providers", undefined, 15000),
+  saveProviders: (body: { priority?: string[]; active_provider?: string }) =>
+    request<ProvidersResponse>("/api/settings/providers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testProvider: (provider: string) =>
+    request<ProviderTestResult>("/api/settings/providers/test", {
+      method: "POST",
+      body: JSON.stringify({ provider }),
+    }, 600000),
+
   continueProject: (id: string) =>
     request<{ ok: boolean; status: string }>(`/api/projects/${id}/continue`, { method: "POST" }),
   genericEstimate: (duration: number, sttModel?: string) =>
@@ -207,6 +279,9 @@ export const api = {
     request<{ coverage: number; missing: number; total: number; translation_issues: number; flags: SegmentFlag[]; blocking: boolean }>(
       `/api/projects/${id}/coverage`
     ),
+  // Phase 1 — Copyright Risk Check: read-only, no data is changed.
+  copyrightCheck: (id: string) =>
+    request<CopyrightCheck>(`/api/projects/${id}/copyright-check`, undefined, 15000),
   verify: (id: string, overrideCoverage = false) =>
     request<{ ok: boolean; coverage: number; flags: SegmentFlag[]; total: number }>(
       `/api/projects/${id}/verify`,

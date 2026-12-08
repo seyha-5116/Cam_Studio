@@ -30,10 +30,22 @@ const config: Config = {
           400: "#fbbf24",
           500: "#f59e0b",
         },
+        camdub: {
+          ink: "#0a0e1a",
+          panel: "#121a2e",
+          raised: "#18223b",
+          border: "#2a3555",
+          primary: "#19e3c1",
+          amber: "#ffb547",
+          danger: "#ff5a5f",
+          success: "#3ddc97",
+        },
       },
       fontFamily: {
         sans: ["var(--font-sans)"],
         khmer: ["var(--font-khmer)"],
+        editor: ["var(--editor-font-sans)"],
+        editorKhmer: ["var(--editor-font-khmer)"],
       },
       boxShadow: {
         glow: "0 0 0 1px rgba(52,211,153,0.18), 0 20px 60px -20px rgba(16,185,129,0.45)",

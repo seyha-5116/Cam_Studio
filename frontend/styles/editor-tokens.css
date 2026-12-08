@@ -1,0 +1,72 @@
+/* CamDub editor brand tokens (Phase 1 of the editor UI rebuild).
+ *
+ * Scoped under `.editor-shell` so other pages keep the existing theme.
+ * Mirrors `lib/editorTokens.ts` — keep the two in sync.
+ *
+ * Rules: no backdrop-filter / blur / heavy shadows on rows (shadows only on
+ * floating menus); motion 120–160ms; prefers-reduced-motion is handled by the
+ * global rule in `app/globals.css`.
+ */
+
+.editor-shell {
+  /* Brand colours */
+  --editor-ink: #0a0e1a;
+  --editor-panel: #121a2e;
+  --editor-raised: #18223b;
+  --editor-border: #2a3555;
+  --editor-text: #ffffff;
+  --editor-text-secondary: #9aa6c0;
+  --editor-primary: #19e3c1;
+  --editor-primary-ink: #04241c;
+  --editor-amber: #ffb547;
+  --editor-danger: #ff5a5f;
+  --editor-success: #3ddc97;
+
+  /* Geometry */
+  --editor-radius-panel: 10px;
+  --editor-radius-control: 8px;
+  --editor-space: 8px;
+  --editor-control-h: 32px;
+  --editor-control-h-lg: 40px;
+  --editor-chip-h: 24px;
+
+  /* Typography */
+  --editor-font-sans: "Poppins", "Kantumruy Pro", "Noto Sans Khmer", system-ui, sans-serif;
+  --editor-font-khmer: "Kantumruy Pro", "Battambang", "Noto Sans Khmer", sans-serif;
+  --editor-font-size-body: 14px;
+  --editor-font-size-khmer-line: 16px;
+  --editor-font-size-secondary: 13px;
+  --editor-font-size-min: 12px;
+  --editor-line-height-khmer: 1.6;
+
+  /* Motion (120–160ms) */
+  --editor-motion: 140ms;
+  --editor-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Shadow — floating menus ONLY, never on rows */
+  --editor-shadow-menu: 0 16px 48px -12px rgba(0, 0, 0, 0.8);
+
+  /* Speaker palette (8, AA on dark) */
+  --editor-speaker-0: #19e3c1;
+  --editor-speaker-1: #38bdf8;
+  --editor-speaker-2: #ffb547;
+  --editor-speaker-3: #f472b6;
+  --editor-speaker-4: #a78bfa;
+  --editor-speaker-5: #a3e635;
+  --editor-speaker-6: #fb923c;
+  --editor-speaker-7: #fb7185;
+
+  /* Layout variables — set from the shell store (useEditorShellStore) */
+  --editor-left-width: 420px;
+  --editor-dock-height: 260px;
+}
+
+/* Khmer line-height inside the editor shell, never below 1.6. */
+.editor-shell .font-khmer {
+  line-height: var(--editor-line-height-khmer);
+}
+
+/* Tabular numbers for timecodes and counts. */
+.editor-shell .tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

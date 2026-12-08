@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -24,6 +25,10 @@ from providers import media
 LOGGER = logging.getLogger(__name__)
 MODEL = "htdemucs"
 SEPARATION_TIMEOUT = 6 * 60 * 60
+# Kill the worker if it prints no PROGRESS: line for this long: a stalled
+# worker that never prints again used to block on the stdout iterator
+# forever, so the six-hour deadline was never evaluated.
+SEPARATION_STALL_SECONDS = 10 * 60
 AUDIO_SAMPLE_RATE = 44100
 SEPARATION_CHUNK_SECONDS = 60
 _WORKER_LOCK = threading.Lock()
@@ -69,7 +74,17 @@ def _run_demucs_isolated(
     progress_callback: Callable[[float, int, int], None] | None = None,
     project_id: str | None = None,
 ) -> Path:
-    """Run Demucs in a child process so a native crash cannot stop the API."""
+    """Run Demucs in a child process so a native crash cannot stop the API.
+
+    The worker's stdout is read through a queue with a timeout instead of a
+    blocking ``for line in process.stdout`` loop: the old loop only checked
+    the deadline when a line arrived, so a worker that stalled without
+    printing blocked forever and the deadline was never evaluated. A
+    watchdog thread kills the worker at the deadline, and the reader loop
+    below also kills it if no ``PROGRESS:`` line arrives for
+    SEPARATION_STALL_SECONDS. Progress reporting and the RESULT:/PROGRESS:
+    worker protocol are otherwise unchanged.
+    """
     backend = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -102,21 +117,85 @@ def _run_demucs_isolated(
     lines: list[str] = []
     deadline = time.monotonic() + SEPARATION_TIMEOUT + 60
     assert process.stdout is not None
+
+    # Reader thread: drains stdout into a queue so the main thread never
+    # blocks on a pipe read. A None sentinel marks end-of-stream.
+    line_queue: queue.Queue[str | None] = queue.Queue()
+    reader_stop = threading.Event()
+
+    def _reader() -> None:
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line_queue.put(line)
+        except Exception:
+            LOGGER.debug("Demucs stdout reader ended", exc_info=True)
+        finally:
+            line_queue.put(None)
+            reader_stop.set()
+
+    reader = threading.Thread(target=_reader, daemon=True, name="demucs-stdout-reader")
+    reader.start()
+
+    # Watchdog thread: kills the worker at the deadline even if the main
+    # thread is busy, so the deadline is enforced independently of output.
+    watchdog_stop = threading.Event()
+
+    def _deadline_watchdog() -> None:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            watchdog_stop.wait(timeout=remaining)
+        if watchdog_stop.is_set():
+            return
+        if process.poll() is None:
+            LOGGER.warning("Demucs worker exceeded the six-hour limit; killing it.")
+            process.kill()
+
+    watchdog = threading.Thread(
+        target=_deadline_watchdog, daemon=True, name="demucs-deadline-watchdog"
+    )
+    watchdog.start()
+
+    last_progress_at = time.monotonic()
+
+    def _check_limits() -> None:
+        now = time.monotonic()
+        if now >= deadline:
+            process.kill()
+            raise RuntimeError(
+                "ការបំបែកសំឡេងយូរពេក (លើស 6 ម៉ោង) ហើយត្រូវបានបញ្ឈប់។ "
+                "សូមសាកល្បងម្តងទៀតដោយជ្រើស speed preset 'fast' ឬប្រើកុំព្យូទ័រដែលមាន GPU។"
+            )
+        if now - last_progress_at >= SEPARATION_STALL_SECONDS:
+            process.kill()
+            raise RuntimeError(
+                "កម្មករបំបែកសំឡេងមិនមានចលនា 10 នាទីហើយ (គ្មានព័ត៌មានវឌ្ឍនភាព) "
+                "ហើយត្រូវបានបញ្ឈប់។ សូមសាកល្បងម្តងទៀត។"
+            )
+
     try:
-        for line in process.stdout:
+        while True:
+            try:
+                line = line_queue.get(timeout=1.0)
+            except queue.Empty:
+                _check_limits()
+                if process.poll() is not None and reader_stop.is_set():
+                    break
+                continue
+            if line is None:
+                break
             lines.append(line.rstrip())
             if len(lines) > 500:
                 del lines[:100]
             if line.startswith("PROGRESS:"):
+                last_progress_at = time.monotonic()
                 try:
                     _, done, total = line.strip().split(":", 2)
                     if progress_callback and int(total) > 0:
                         progress_callback(100 * int(done) / int(total), int(done), int(total))
                 except (ValueError, TypeError):
                     LOGGER.debug("Ignoring malformed Demucs progress: %s", line.strip())
-            if time.monotonic() >= deadline:
-                process.kill()
-                raise RuntimeError("Dialogue separation worker exceeded the six-hour limit.")
+            _check_limits()
         returncode = process.wait(timeout=10)
         if project_id:
             with _WORKER_LOCK:
@@ -128,6 +207,8 @@ def _run_demucs_isolated(
         process.wait()
         raise
     finally:
+        watchdog_stop.set()
+        reader.join(timeout=5)
         if project_id:
             with _WORKER_LOCK:
                 if _ACTIVE_WORKERS.get(project_id) is process:
@@ -564,6 +645,28 @@ async def run(project: dict, report: Reporter) -> None:
     folder = audio_dir(project["id"])
     background = folder / "background.wav"
     preset = str(project.get("speed_preset") or "balanced").lower()
+    # P7: light separation / fast draft (Settings) behave like the fast
+    # preset: skip Demucs and keep an FFmpeg stereo extract. The ".preset"
+    # marker records the path so a later balanced run re-separates.
+    settings = db.get_settings()
+    if settings.get("light_separation") or settings.get("fast_draft"):
+        preset = "fast"
+    # P7: video-hash cache — reuse already-separated stems for this video.
+    try:
+        from pipeline.base import cache_lookup, cache_put, video_hash
+
+        vhash = video_hash(source)
+        cached = cache_lookup(vhash, "background.wav")
+        if cached is not None and cached != background:
+            import shutil
+
+            shutil.copyfile(cached, background)
+            background.with_suffix(".preset").write_text(preset, encoding="utf-8")
+            LOGGER.info("Separate: cache hit for video %s (background.wav)", vhash)
+            await report(100, device="cache")
+            return
+    except Exception:
+        LOGGER.debug("Separate cache lookup failed; proceeding", exc_info=True)
     if background.is_file() and background.stat().st_size > 44:
         duration = await asyncio.to_thread(media.clip_duration, background)
         preset_file = background.with_suffix(".preset")
@@ -615,4 +718,11 @@ async def run(project: dict, report: Reporter) -> None:
         _separate, source, folder, model_cache, progress, preset, project["id"], device_state
     )
     background.with_suffix(".preset").write_text(preset, encoding="utf-8")
+    # P7: cache the produced stem for the next run of the same video.
+    try:
+        from pipeline.base import cache_put, video_hash
+
+        cache_put(video_hash(source), "background.wav", background)
+    except Exception:
+        LOGGER.debug("Separate cache store failed", exc_info=True)
     await report(100, device=device_state.get("device"))

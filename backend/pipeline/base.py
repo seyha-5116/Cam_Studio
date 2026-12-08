@@ -1,7 +1,16 @@
-"""Shared helpers for pipeline stages."""
+"""Shared helpers for pipeline stages.
+
+P7 intermediate cache: extracted audio, separated stems and STT JSON are
+cached per video hash under ``<temp>/cache/<video_hash>/``. Re-running the
+same video reuses them instead of redoing hours of work. A cache entry is
+only trusted when the file exists, is non-empty, and its recorded size
+still matches; anything else is a miss and is recomputed.
+"""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -19,7 +28,7 @@ _THAI_TO_KHMER: dict[str, str] = {
     "บ": "ប", "ป": "ប", "ผ": "ផ", "พ": "ព", "ฟ": "ហ", "ภ": "ភ", "ม": "ម",
     "ย": "យ", "ร": "រ", "ล": "ល", "ว": "វ", "ศ": "ស", "ษ": "ស",
     "ส": "ស", "ห": "ហ", "ฬ": "ល", "อ": "អ", "ฮ": "ហ",
-    "ะ": "ះ", "ั": "ា", "ิ": "ី", "ี": "ី", "ุ": "ុ", "ู": "ូ",
+    "ะ": "ះ", "ั": "ា", "ิ": "ី", "ี": "ី", "ុ": "ុ", "ู": "ូ",
     "เ": "េ", "แ": "ែ", "โ": "ោ", "ใ": "ៃ", "ไ": "ៃ", "ำ": "ាំ",
     "ํ": "ំ", "ๅ": "ោ", "ฤ": "្ឫ", "ฦ": "្ឫ", "ฯ": "។",
     "๐": "០", "๑": "១", "๒": "២", "๓": "៣", "๔": "៤",
@@ -95,6 +104,82 @@ def exports_dir(project_id: str) -> Path:
     path = project_dir(project_id) / "exports"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# --------------------------------------------------------------------------- #
+# P7: video-hash intermediate cache
+# --------------------------------------------------------------------------- #
+def video_hash(path: str | Path) -> str:
+    """Stable hash for a source video without reading the whole file.
+
+    Hashes the file size + the first and last 1 MiB (a full hash of a
+    2-hour video would take minutes and defeat the cache). Two different
+    videos of the same size would also need identical head/tail bytes to
+    collide, which is not a realistic input here.
+    """
+    path = Path(path)
+    digest = hashlib.sha256()
+    try:
+        size = path.stat().st_size
+        digest.update(str(size).encode())
+        with path.open("rb") as fh:
+            digest.update(fh.read(1024 * 1024))
+            if size > 1024 * 1024:
+                fh.seek(max(0, size - 1024 * 1024))
+                digest.update(fh.read(1024 * 1024))
+    except OSError:
+        digest.update(str(path).encode())
+    return digest.hexdigest()[:32]
+
+
+def cache_dir(video_hash_value: str) -> Path:
+    """Cache folder for one video hash (created on demand)."""
+    settings = db.get_settings()
+    path = config.temp_dir(settings) / "cache" / video_hash_value
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cache_lookup(video_hash_value: str, name: str) -> Path | None:
+    """Return the cached file when it exists and is non-empty (hit), else
+    None (miss). Callers log hit/miss themselves."""
+    candidate = cache_dir(video_hash_value) / name
+    if candidate.is_file() and candidate.stat().st_size > 0:
+        return candidate
+    return None
+
+
+def cache_put(video_hash_value: str, name: str, source: str | Path) -> Path:
+    """Copy a freshly produced intermediate into the cache (best effort:
+    a failed copy must never fail the stage that produced the file)."""
+    import shutil
+
+    target = cache_dir(video_hash_value) / name
+    try:
+        if Path(source) != target:
+            shutil.copyfile(source, target)
+    except OSError:
+        pass
+    return target
+
+
+def cache_meta(video_hash_value: str) -> dict:
+    """Sidecar JSON describing what is cached for a video hash."""
+    meta_path = cache_dir(video_hash_value) / "meta.json"
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def cache_meta_put(video_hash_value: str, **fields) -> None:
+    meta_path = cache_dir(video_hash_value) / "meta.json"
+    try:
+        meta = cache_meta(video_hash_value)
+        meta.update(fields)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def build_timeline() -> tuple[list[dict], float]:

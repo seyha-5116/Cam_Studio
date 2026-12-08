@@ -6,11 +6,15 @@ import { useParams, useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
+  Bell,
+  BellOff,
   CheckCircle2,
   Circle,
   Clock3,
   Cpu,
+  Download,
   Loader2,
+  Pause,
   RotateCcw,
   Sparkles,
   Square,
@@ -23,8 +27,10 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/components/ToastProvider";
 import { api } from "@/lib/api";
 import { FALLBACK_META } from "@/lib/meta";
-import type { JobState, Project, StageState, StageTiming } from "@/lib/types";
+import type { JobErrorCode, JobStageState, JobState, Project, StageState, StageTiming } from "@/lib/types";
 import { cn, estimateRemaining, formatTime } from "@/lib/utils";
+import { t } from "@/lib/i18n";
+import { notifyJobEvent, notifyPermission, playBeep, requestNotifyPermission } from "@/lib/notify";
 
 type ErrorGuide = {
   code: string;
@@ -176,6 +182,51 @@ function khmerError(raw?: string | null, projectId?: string): ErrorGuide {
   };
 }
 
+// ---- P1-P10 helpers ----
+// The 11 canonical stages (backend pipeline/demo_data.py STAGES).
+// FALLBACK_META in the repo predates the "verify" stage, so the local
+// fallback is built here — never render fewer than 11 stages.
+const STAGE_11_FALLBACK: { key: string; label: string; label_en: string }[] = [
+  { key: "ingest", label: "នាំចូលវីដេអូ", label_en: "Ingest" },
+  { key: "separate", label: "ញែកសំឡេង", label_en: "Separate audio" },
+  { key: "stt", label: "ស្តាប់ភាសាចិន", label_en: "Speech to text" },
+  { key: "diarize", label: "ញែកតួអង្គ", label_en: "Diarization" },
+  { key: "translate", label: "បកប្រែជាខ្មែរ", label_en: "Translate" },
+  { key: "refine", label: "កែសម្រួលភាសា", label_en: "Refine" },
+  { key: "verify", label: "ផ្ទៀងផ្ទាត់អត្ថន័យ", label_en: "Verify meaning" },
+  { key: "tts", label: "បង្កើតសំឡេង", label_en: "Voice synthesis" },
+  { key: "style", label: "កែសំឡេង", label_en: "Voice styling" },
+  { key: "timing", label: "ផ្គូផ្គងពេលវេលា", label_en: "Timing" },
+  { key: "render", label: "បង្កើតឯកសារ", label_en: "Render" },
+];
+
+function fallbackStages11(): StageState[] {
+  return STAGE_11_FALLBACK.map((stage) => ({
+    key: stage.key,
+    label: stage.label,
+    label_en: stage.label_en,
+    status: "pending" as const,
+    pct: 0,
+  }));
+}
+
+// P6: map the backend job_state.stages contract onto the page's StageState.
+function jobStagesToStageStates(job: JobState | null): StageState[] | null {
+  if (!job?.stages?.length) return null;
+  return job.stages.map((stage: JobStageState) => ({
+    key: stage.key,
+    label: stage.label_km,
+    label_en: stage.label_en,
+    status:
+      stage.status === "failed"
+        ? "error"
+        : stage.status === "waiting"
+          ? "pending"
+          : stage.status,
+    pct: stage.status === "done" ? 100 : stage.status === "running" ? 50 : 0,
+  }));
+}
+
 export default function ProcessingPage() {
   const params = useParams<{ id: string }>();
   const id = params?.id as string;
@@ -196,6 +247,20 @@ export default function ProcessingPage() {
   const [retrying, setRetrying] = useState(false);
   const [showLog, setShowLog] = useState(false);
   const [resuming, setResuming] = useState(false);
+  // P3/P4/P6/P10 state
+  const [showTech, setShowTech] = useState(false);
+  const [retryingStage, setRetryingStage] = useState<string | null>(null);
+  const [downloadingLog, setDownloadingLog] = useState(false);
+  const [notifyOn, setNotifyOn] = useState(false);
+  const [counts, setCounts] = useState<{
+    sentence_count: number | null;
+    speaker_count: number | null;
+    translated_count: number | null;
+    total_sentences: number | null;
+  }>({ sentence_count: null, speaker_count: null, translated_count: null, total_sentences: null });
+  const autoResumedFor = useRef<number | null>(null);
+  const notifiedFor = useRef<string | null>(null);
+  const prevCooldown = useRef(0);
   const [confirming, setConfirming] = useState<string | null>(null);
   const startedAt = useRef(Date.now());
   const redirected = useRef(false);
@@ -206,8 +271,12 @@ export default function ProcessingPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // F18b: the timings poll used to keep running every 5s after the job
+  // reached a terminal status, until unmount. It now stops on terminal
+  // status (the effect re-runs when `status` changes and returns early).
+  const isTerminalStatus = ["ready", "failed", "cancelled", "exported", "paused"].includes(status);
   useEffect(() => {
-    if (!id) return;
+    if (!id || isTerminalStatus) return;
     let active = true;
     const refresh = () => api.projectTimings(id).then((result) => {
       if (active) setTimings(result.timings);
@@ -215,7 +284,7 @@ export default function ProcessingPage() {
     void refresh();
     const timer = window.setInterval(refresh, 5000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [id]);
+  }, [id, isTerminalStatus]);
 
   const applyStages = useCallback((next: StageState[]) => {
     if (next && next.length) setStages(next);
@@ -290,6 +359,12 @@ export default function ProcessingPage() {
         const payload = await api.getProject(id);
         if (!alive) return;
         setProject(payload.project);
+        setCounts({
+          sentence_count: payload.sentence_count ?? payload.project.sentence_count ?? null,
+          speaker_count: payload.speaker_count ?? payload.project.speaker_count ?? null,
+          translated_count: payload.translated_count ?? payload.project.translated_count ?? null,
+          total_sentences: payload.total_sentences ?? payload.project.total_sentences ?? null,
+        });
         applyData({ ...payload.project, job_state: payload.job_state });
       } catch {
         if (alive) setConnection("polling");
@@ -306,7 +381,8 @@ export default function ProcessingPage() {
 
     const connect = () => {
       if (!alive) return;
-      setConnection(attempt === 0 ? "reconnecting" : "reconnecting");
+      // F18a: dead ternary simplified — both branches were "reconnecting".
+      setConnection("reconnecting");
       es = new EventSource(api.eventsUrl(id));
       es.onopen = () => {
         if (!alive) return;
@@ -349,6 +425,12 @@ export default function ProcessingPage() {
       .then((payload) => {
         if (!alive) return;
         setProject(payload.project);
+        setCounts({
+          sentence_count: payload.sentence_count ?? payload.project.sentence_count ?? null,
+          speaker_count: payload.speaker_count ?? payload.project.speaker_count ?? null,
+          translated_count: payload.translated_count ?? payload.project.translated_count ?? null,
+          total_sentences: payload.total_sentences ?? payload.project.total_sentences ?? null,
+        });
         applyData({ ...payload.project, job_state: payload.job_state });
         if (!terminalStatuses.includes(payload.project.status)) connect();
       })
@@ -371,15 +453,14 @@ export default function ProcessingPage() {
   }, [id, applyStages, router, toast]);
 
   const displayStages = useMemo<StageState[]>(() => {
+    // P6: backend job_state.stages is the source of truth (all 11, with
+    // real status + elapsed time). Then the SSE stage list, then the
+    // local 11-stage fallback (FALLBACK_META lacks "verify").
+    const fromJob = jobStagesToStageStates(jobState);
+    if (fromJob) return fromJob;
     if (stages.length) return stages;
-    return FALLBACK_META.stages.map((stage) => ({
-      key: stage.key,
-      label: stage.label,
-      label_en: stage.label_en,
-      status: "pending" as const,
-      pct: 0,
-    }));
-  }, [stages]);
+    return fallbackStages11();
+  }, [stages, jobState]);
 
   const currentStage =
     displayStages.find((stage) => stage.key === project?.current_stage) ||
@@ -390,6 +471,131 @@ export default function ProcessingPage() {
   const cooldownSeconds = jobState?.retry_at
     ? Math.max(0, Math.ceil(jobState.retry_at - clockNow / 1000))
     : 0;
+
+  // ---- P3: exactly ONE error state, from job_state.error_code ----
+  // Legacy payloads have no error_code: only the old "LLM_QUOTA" marker
+  // maps to RATE_LIMITED. Nothing else is guessed — no error_code means
+  // the old fallback UI below, never two messages at once.
+  const errorCode: JobErrorCode | null =
+    jobState?.error_code ?? (jobState?.error === "LLM_QUOTA" ? "RATE_LIMITED" : null);
+  const singleError = useMemo(() => {
+    if (!errorCode) return null;
+    const copy: Record<
+      JobErrorCode,
+      { title: string; message: string; action: "key" | "model" | "resume-now" | "retry" }
+    > = {
+      MISSING_KEY: { title: t("processing", "errorMissingKeyTitle"), message: jobState?.error_message_km || t("processing", "errorMissingKey"), action: "key" },
+      INVALID_KEY: { title: t("processing", "errorInvalidKeyTitle"), message: jobState?.error_message_km || t("processing", "errorInvalidKey"), action: "key" },
+      RATE_LIMITED: { title: t("processing", "errorRateLimitedTitle"), message: jobState?.error_message_km || t("processing", "errorRateLimited"), action: "resume-now" },
+      QUOTA_EXHAUSTED: { title: t("processing", "errorQuotaTitle"), message: jobState?.error_message_km || t("processing", "errorQuota"), action: "resume-now" },
+      NETWORK_ERROR: { title: t("processing", "errorNetworkTitle"), message: jobState?.error_message_km || t("processing", "errorNetwork"), action: "retry" },
+      MODEL_ERROR: { title: t("processing", "errorModelTitle"), message: jobState?.error_message_km || t("processing", "errorModel"), action: "model" },
+      UNKNOWN: { title: t("processing", "errorUnknownTitle"), message: jobState?.error_message_km || t("processing", "errorUnknown"), action: "retry" },
+    };
+    return { code: errorCode, ...copy[errorCode] };
+  }, [errorCode, jobState?.error_message_km]);
+  const isRateLimited = errorCode === "RATE_LIMITED" || errorCode === "QUOTA_EXHAUSTED";
+
+  // ---- P6/P7: ring + device + realtime factor + ETA, all from job_state ----
+  const overallPct = jobState?.overall_pct ?? progress;
+  const deviceLabel =
+    jobState?.device === "cuda"
+      ? t("processing", "deviceGpu")
+      : jobState?.device === "cpu"
+        ? t("processing", "deviceCpu")
+        : null;
+  const realtimeFactorText =
+    jobState?.realtime_factor != null
+      ? `x${jobState.realtime_factor.toFixed(1)} ${t("processing", "realtimeFactor")}`
+      : null;
+  const currentStageLabelKm =
+    (jobState?.current_stage_key &&
+      displayStages.find((stage) => stage.key === jobState.current_stage_key)?.label) ||
+    currentStage?.label ||
+    "កំពុងដំណើរការ";
+  const elapsedByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    jobState?.stages?.forEach((stage) => {
+      if (stage.elapsed_seconds != null) map.set(stage.key, stage.elapsed_seconds);
+    });
+    timings.forEach((timing) => {
+      if (!map.has(timing.stage)) map.set(timing.stage, timing.duration_seconds);
+    });
+    return map;
+  }, [jobState, timings]);
+  const stageStatusKm = (stageStatus: StageState["status"]) =>
+    stageStatus === "done"
+      ? t("processing", "stageDone")
+      : stageStatus === "running"
+        ? t("processing", "stageRunning")
+        : stageStatus === "error"
+          ? t("processing", "stageFailed")
+          : stageStatus === "paused"
+            ? t("processing", "stagePaused")
+            : t("processing", "stageWaiting");
+
+  // ---- P5: real sentence counts — never "—" after STT ----
+  const totalSentences =
+    counts.total_sentences ?? project?.total_sentences ?? counts.sentence_count ?? project?.sentence_count ?? null;
+  const translatedCount = counts.translated_count ?? project?.translated_count ?? null;
+  const speakerCount = counts.speaker_count ?? project?.speaker_count ?? null;
+  const sttDone =
+    displayStages.find((stage) => stage.key === "stt")?.status === "done" ||
+    (translatedCount != null && translatedCount > 0) ||
+    (totalSentences != null && totalSentences > 0);
+  const sentenceStatValue =
+    totalSentences != null && totalSentences > 0
+      ? `${(translatedCount ?? 0).toLocaleString("en-US")} / ${totalSentences.toLocaleString("en-US")}`
+      : sttDone
+        ? `${(translatedCount ?? 0).toLocaleString("en-US")}`
+        : t("processing", "waitingSentences");
+  const speakerStatSub = speakerCount != null ? `${t("processing", "speakers")} ${speakerCount}` : undefined;
+
+  // ---- P4: auto-resume once, when the backend retry_at countdown hits 0 ----
+  // The countdown is derived from job_state.retry_at (epoch) on every
+  // render, so a refresh keeps the same remaining time — there is no
+  // client-only timer to reset.
+  useEffect(() => {
+    if (
+      prevCooldown.current > 0 &&
+      cooldownSeconds === 0 &&
+      isRateLimited &&
+      (status === "paused" || status === "failed") &&
+      jobState?.retry_at != null &&
+      autoResumedFor.current !== jobState.retry_at
+    ) {
+      autoResumedFor.current = jobState.retry_at;
+      void api
+        .resumeProject(id)
+        .then(() => window.location.reload())
+        .catch(() => {
+          autoResumedFor.current = null;
+        });
+    }
+    prevCooldown.current = cooldownSeconds;
+  }, [cooldownSeconds, isRateLimited, status, id, jobState?.retry_at]);
+
+  // ---- P10: notification + beep, only if the user enabled them ----
+  useEffect(() => {
+    try {
+      setNotifyOn(notifyPermission() === "granted");
+    } catch {
+      /* notifications unavailable — stay silent */
+    }
+  }, []);
+  useEffect(() => {
+    if (!notifyOn) return;
+    if ((status === "ready" || status === "exported") && notifiedFor.current !== "done") {
+      notifiedFor.current = "done";
+      notifyJobEvent("done", t("processing", "jobDone"), t("processing", "jobDoneBody"));
+    } else if (
+      (status === "failed" || (status === "paused" && jobState?.needs_attention)) &&
+      notifiedFor.current !== "attention"
+    ) {
+      notifiedFor.current = "attention";
+      notifyJobEvent("attention", t("processing", "jobAttention"), t("processing", "jobAttentionBody"));
+    }
+  }, [status, notifyOn, jobState?.needs_attention]);
 
   const completed = displayStages.filter((stage) => stage.status === "done").length;
   // Real sentence count: prefer a segments array on the project payload,
@@ -467,6 +673,105 @@ export default function ProcessingPage() {
     }
   };
 
+  // P6: retry one failed stage only.
+  const retryOneStage = async (stageKey: string) => {
+    setRetryingStage(stageKey);
+    try {
+      await api.retryStage(id, stageKey);
+      toast("info", t("processing", "stageRetried"), "ព្យាយាមម្តងទៀត");
+      window.location.reload();
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : t("processing", "stageRetryFailed"));
+      setRetryingStage(null);
+    }
+  };
+
+  // P10: download the backend job log as a .txt file.
+  const downloadLog = async () => {
+    setDownloadingLog(true);
+    try {
+      const blob = await api.downloadProjectLogs(id);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `camdub-${id}-log.txt`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+      toast("success", t("processing", "logDownloaded"), "រួចរាល់");
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : t("processing", "logDownloadFailed"));
+    } finally {
+      setDownloadingLog(false);
+    }
+  };
+
+  // P10: notifications are only requested after this user gesture.
+  const toggleNotify = async () => {
+    if (notifyOn) {
+      setNotifyOn(false);
+      return;
+    }
+    const permission = await requestNotifyPermission();
+    if (permission === "granted") {
+      setNotifyOn(true);
+      playBeep();
+      toast("success", t("processing", "notifyOn"), "រួចរាល់");
+    } else {
+      toast("info", t("processing", "notifyDenied"));
+    }
+  };
+
+  // P3: the ONE error card for the current error_code. One message, one
+  // primary action — key/rate-limit messages are never shown together.
+  const renderSingleError = () => {
+    if (!singleError) return null;
+    return (
+      <div className="mt-1.5">
+        <p className="font-khmer text-[13px] leading-[1.7] text-amber-100/80">{singleError.message}</p>
+        {isRateLimited && cooldownSeconds > 0 ? (
+          <p className="mt-2 font-khmer text-[12px] leading-[1.7] text-amber-200/80">
+            {t("processing", "autoResumeIn")} {formatTime(cooldownSeconds)}
+          </p>
+        ) : null}
+        <div className="mt-2.5 flex flex-wrap gap-2">
+          {singleError.action === "key" ? (
+            <Link href="/settings?setup=1#ai-provider" className="btn btn-primary btn-sm">
+              <span className="font-khmer">{t("processing", "checkKey")}</span>
+            </Link>
+          ) : singleError.action === "model" ? (
+            <Link href="/settings?setup=1#ai-provider" className="btn btn-primary btn-sm">
+              <span className="font-khmer">{t("processing", "checkModelInSettings")}</span>
+            </Link>
+          ) : singleError.action === "resume-now" ? (
+            <button onClick={resume} disabled={resuming} className="btn btn-primary btn-sm">
+              {resuming ? <Loader2 size={13} className="animate-spin" /> : <ArrowRight size={13} />}
+              <span className="font-khmer">{t("processing", "resumeNow")}</span>
+            </button>
+          ) : (
+            <button onClick={retry} disabled={retrying} className="btn btn-primary btn-sm">
+              {retrying ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+              <span className="font-khmer">{t("processing", "retry")}</span>
+            </button>
+          )}
+        </div>
+        <button
+          onClick={() => setShowTech((value) => !value)}
+          className="mt-2 text-[11.5px] text-white/40 underline-offset-2 hover:text-white/70 hover:underline"
+        >
+          {showTech ? t("processing", "hideTechInfo") : t("processing", "techInfo")}
+        </button>
+        {showTech ? (
+          <div className="mt-2 rounded-lg bg-black/40 p-2.5 text-[11px] leading-[1.7] text-white/50">
+            <div>{t("processing", "provider")}: {jobState?.provider ?? "—"}</div>
+            <div>{t("processing", "httpStatus")}: {jobState?.http_status ?? "—"}</div>
+            <div>{t("processing", "lastError")}: {jobState?.last_error ?? error ?? "—"}</div>
+            <div>{t("processing", "retryCount")}: {jobState?.retry_count ?? 0}</div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   const detectedLanguage = useMemo(() => {
     const raw = project?.detected_language;
     if (!raw) return null;
@@ -504,7 +809,7 @@ export default function ProcessingPage() {
   const ringSize = 176;
   const radius = 74;
   const circumference = 2 * Math.PI * radius;
-  const offset = circumference - (Math.min(100, progress) / 100) * circumference;
+  const offset = circumference - (Math.min(100, overallPct) / 100) * circumference;
 
   return (
     <div className="page-enter">
@@ -518,6 +823,14 @@ export default function ProcessingPage() {
               <ArrowLeft size={13} />
               <span className="font-khmer">ត្រឡប់</span>
             </Link>
+            <button onClick={downloadLog} disabled={downloadingLog} className="btn btn-ghost btn-sm">
+              {downloadingLog ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+              <span className="font-khmer">{t("processing", "downloadLog")}</span>
+            </button>
+            <button onClick={toggleNotify} className="btn btn-ghost btn-sm">
+              {notifyOn ? <Bell size={13} /> : <BellOff size={13} />}
+              <span className="font-khmer">{notifyOn ? t("processing", "notifyOff") : t("processing", "notifyOn")}</span>
+            </button>
             <StatusBadge status={status} />
           </>
         }
@@ -531,9 +844,9 @@ export default function ProcessingPage() {
                 <Cpu size={15} />
               </div>
               <div>
-                <div className="font-khmer text-[13px] font-medium text-white/85">ជំហានដំណើរការ</div>
-                <div className="font-khmer text-[12.5px] text-white/55">
-                  ជំហាន {completed}/{displayStages.length}
+                <div className="font-khmer text-[13px] font-medium leading-[1.7] text-white/85">{t("processing", "steps")}</div>
+                <div className="font-khmer text-[12.5px] leading-[1.7] text-white/55">
+                  {t("processing", "stage")} {completed}/{displayStages.length}
                 </div>
               </div>
             </div>
@@ -574,7 +887,8 @@ export default function ProcessingPage() {
               {displayStages.map((stage, index) => {
                 const running = stage.status === "running";
                 const done = stage.status === "done";
-                const failed = stage.status === "error";
+                const pausedStage = stage.status === "paused";
+                const failed = stage.status === "error" || (stage.status as string) === "failed";
                 return (
                   <div
                     key={stage.key}
@@ -586,7 +900,9 @@ export default function ProcessingPage() {
                           ? "border-white/[0.05] bg-white/[0.015]"
                           : failed
                             ? "border-rose-400/25 bg-rose-400/[0.05]"
-                            : "border-transparent"
+                            : pausedStage
+                              ? "border-amber-400/25 bg-amber-400/[0.05]"
+                              : "border-transparent"
                     )}
                   >
                     <span className="relative z-10 grid h-7 w-7 shrink-0 place-items-center rounded-full border border-white/10 bg-[#0b0f14]">
@@ -596,6 +912,8 @@ export default function ProcessingPage() {
                         <Loader2 size={15} className="animate-spin text-cyan-300" />
                       ) : failed ? (
                         <TriangleAlert size={14} className="text-rose-400" />
+                      ) : pausedStage ? (
+                        <Pause size={14} className="text-amber-300" />
                       ) : (
                         <Circle size={12} className="text-white/20" />
                       )}
@@ -639,19 +957,33 @@ export default function ProcessingPage() {
                           />
                         </div>
                       )}
-                      {running && (stage.substage || stage.items_total != null) ? (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-khmer text-[10.5px] text-cyan-100/50">
-                          {stage.substage ? <span>{stage.substage}</span> : null}
-                          {stage.items_total != null ? (
-                            <span>
-                              {stage.items_done || 0}/{stage.items_total} ធាតុ
-                              {stage.items_per_second != null && stage.items_per_second > 0
-                                ? ` · ${stage.items_per_second.toFixed(1)}/វិនាទី`
-                                : ""}
-                              {stage.eta_seconds != null ? ` · នៅសល់ ${formatTime(stage.eta_seconds)}` : ""}
-                            </span>
-                          ) : null}
-                        </div>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-khmer text-[10.5px] leading-[1.6] text-white/45">
+                        <span>{stageStatusKm(stage.status)}</span>
+                        {elapsedByKey.get(stage.key) != null ? (
+                          <span>· {t("processing", "elapsed")} {formatTime(elapsedByKey.get(stage.key) ?? 0)}</span>
+                        ) : null}
+                        {running && realtimeFactorText ? <span>· {realtimeFactorText}</span> : null}
+                        {running && stage.eta_seconds != null ? (
+                          <span>· {t("processing", "etaStage")} {formatTime(stage.eta_seconds)}</span>
+                        ) : null}
+                        {stage.substage ? <span>· {stage.substage}</span> : null}
+                        {running && stage.items_total != null ? (
+                          <span>· {stage.items_done || 0}/{stage.items_total} ធាតុ</span>
+                        ) : null}
+                      </div>
+                      {failed ? (
+                        <button
+                          onClick={() => void retryOneStage(stage.key)}
+                          disabled={retryingStage === stage.key}
+                          className="btn btn-soft btn-sm mt-2"
+                        >
+                          {retryingStage === stage.key ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <RotateCcw size={13} />
+                          )}
+                          <span className="font-khmer">{t("processing", "retryStage")}</span>
+                        </button>
                       ) : null}
                     </div>
                     <span className="hidden w-6 shrink-0 text-right text-[12px] tabular-nums text-white/50 sm:block">
@@ -668,7 +1000,7 @@ export default function ProcessingPage() {
           <div className="panel relative overflow-hidden p-5">
             <div className="pointer-events-none absolute -right-16 -top-20 h-48 w-48 rounded-full bg-emerald-400/10 blur-3xl" />
             <div className="flex items-center justify-between">
-              <span className="eyebrow text-[11px]">វឌ្ឍនភាពរួម</span>
+              <span className="eyebrow text-[11px]">{t("processing", "overallProgress")}</span>
               <span className="chip chip-aqua text-[11px]">
                 <Clock3 size={10} />
                 {isDone
@@ -685,8 +1017,8 @@ export default function ProcessingPage() {
               </span>
             </div>
 
-            <div className="relative mx-auto mt-3 flex w-full max-w-[230px] items-center justify-center">
-              <svg width={ringSize} height={ringSize} className="-rotate-90">
+            <div className="relative mx-auto mt-3 flex w-full max-w-[230px] items-center justify-center overflow-visible pt-4">
+              <svg width={ringSize} height={ringSize} className="-rotate-90 overflow-visible">
                 <circle
                   cx={ringSize / 2}
                   cy={ringSize / 2}
@@ -718,10 +1050,10 @@ export default function ProcessingPage() {
               </svg>
               <div className="absolute inset-0 flex flex-col items-center justify-center">
                 <div className="text-[38px] font-semibold leading-none text-white">
-                  {Math.round(progress)}
+                  {Math.round(overallPct)}
                   <span className="ml-0.5 text-[16px] text-white/35">%</span>
                 </div>
-                <div className="mt-2 font-khmer text-[12px] text-white/40">
+                <div className="mt-2 font-khmer text-[12px] leading-[1.7] text-white/40">
                   {isFailed
                     ? "មានបញ្ហា"
                     : isCancelled
@@ -730,7 +1062,7 @@ export default function ProcessingPage() {
                         ? "ផ្អាក"
                         : isDone
                           ? "បានបញ្ចប់"
-                          : currentStage?.label || "កំពុងដំណើរការ"}
+                          : currentStageLabelKm}
                 </div>
                 {(isDone || redirecting) && (
                   <div className="mt-2 flex items-center gap-1 text-[11.5px] text-emerald-300">
@@ -742,37 +1074,54 @@ export default function ProcessingPage() {
 
             <div className="mt-4 grid grid-cols-3 gap-2">
               {[
-                { label: "ប្រយោគ", value: isDone ? (segmentCount != null ? String(segmentCount) : "—") : "—" },
-                { label: "រយៈពេល", value: duration ? formatTime(duration) : "—" },
-                { label: "ដំណាក់កាល", value: `${completed}/${displayStages.length}` },
+                { label: t("processing", "sentences"), value: sentenceStatValue, sub: speakerStatSub },
+                { label: t("processing", "duration"), value: duration ? formatTime(duration) : "—", sub: undefined },
+                { label: t("processing", "stage"), value: `${completed}/${displayStages.length}`, sub: undefined },
               ].map((item) => (
                 <div
                   key={item.label}
                   className="rounded-xl border border-white/[0.06] bg-black/20 px-2 py-2.5 text-center"
                 >
-                  <div className="text-[14px] font-semibold text-white/85">{item.value}</div>
-                  <div className="mt-0.5 font-khmer text-[11px] text-white/30">{item.label}</div>
+                  <div className="text-[14px] font-semibold leading-[1.5] text-white/85">{item.value}</div>
+                  <div className="mt-0.5 font-khmer text-[11px] leading-[1.6] text-white/30">{item.label}</div>
+                  {item.sub ? (
+                    <div className="font-khmer text-[11px] leading-[1.6] text-white/30">{item.sub}</div>
+                  ) : null}
                 </div>
               ))}
             </div>
 
             <div className="mt-4 rounded-xl border border-white/[0.06] bg-black/20 p-3">
               <div className="flex items-center justify-between">
-                <span className="font-khmer text-[12px] text-white/65">របាយការណ៍ពេលវេលា</span>
+                <span className="font-khmer text-[12px] leading-[1.7] text-white/65">{t("processing", "timeReport")}</span>
                 <span className="font-khmer text-[11px] text-white/35">
                   {project?.speed_preset === "fast" ? "លឿន" : project?.speed_preset === "quality" ? "គុណភាពខ្ពស់" : "ធម្មតា"}
                 </span>
               </div>
               {project?.speed_preset === "fast" && (
-                <p className="mt-1 font-khmer text-[11px] leading-relaxed text-amber-100/60">Fast mode: សំឡេងនិយាយដើមអាចនៅឮ។</p>
+                <p className="mt-1 font-khmer text-[11px] leading-[1.7] text-amber-100/60">{t("processing", "fastModeNote")}</p>
               )}
+              {deviceLabel || jobState?.eta_seconds != null ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {deviceLabel ? (
+                    <span className="rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200/80">
+                      {deviceLabel}
+                    </span>
+                  ) : null}
+                  {jobState?.eta_seconds != null ? (
+                    <span className="font-khmer text-[11px] leading-[1.7] text-white/50">
+                      {t("processing", "etaOverall")}: {formatTime(jobState.eta_seconds)}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
               {timings.length ? (
                 <div className="mt-2 space-y-1.5">
                   {[...timings].sort((a, b) => b.duration_seconds - a.duration_seconds).slice(0, 4).map((item) => {
                     const stage = displayStages.find((entry) => entry.key === item.stage);
                     return <div key={`${item.stage}-${item.started_at}`} className="flex items-center justify-between gap-2 text-[11px]">
                       <span className="truncate font-khmer text-white/50">{stage?.label_en || item.stage}</span>
-                      <span className="shrink-0 tabular-nums text-white/70">{formatTime(item.duration_seconds)}{item.items_per_second ? ` · ${item.items_per_second.toFixed(1)}/s` : ""}</span>
+                      <span className="shrink-0 tabular-nums text-white/70">{formatTime(item.duration_seconds)}{realtimeFactorText ? ` · ${realtimeFactorText}` : ""}</span>
                     </div>;
                   })}
                 </div>
@@ -783,9 +1132,11 @@ export default function ProcessingPage() {
               <div className="mt-4 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3.5 py-3">
                 <div className="flex items-center gap-1.5 text-[13px] font-medium text-amber-200">
                   <TriangleAlert size={13} />
-                  {needsLanguage
-                    ? "បញ្ជាក់ភាសាមុនពេលស្តាប់សំឡេង"
-                    : `ផ្អាកនៅជំហាន ${currentStage?.label || "បច្ចុប្បន្ន"}`}
+                  {singleError
+                    ? singleError.title
+                    : needsLanguage
+                      ? "បញ្ជាក់ភាសាមុនពេលស្តាប់សំឡេង"
+                      : `ផ្អាកនៅជំហាន ${currentStage?.label || "បច្ចុប្បន្ន"}`}
                 </div>
                 {needsLanguage ? (
                   <>
@@ -825,29 +1176,25 @@ export default function ProcessingPage() {
                         ))}
                     </div>
                   </>
+                ) : singleError ? (
+                  renderSingleError()
                 ) : (
                   <>
-                    <p className="mt-1.5 font-khmer text-[13px] leading-relaxed text-amber-100/80">
-                      {error ||
-                        "ត្រូវការ API key ឬ Ollama ដើម្បីបន្ត។ ការងារដែលបានធ្វើរួចត្រូវបានរក្សាទុក។"}
+                    <p className="mt-1.5 font-khmer text-[13px] leading-[1.7] text-amber-100/80">
+                      {error || t("processing", "errorMissingKey")}
                     </p>
-                    {cooldownSeconds > 0 && jobState?.error === "LLM_QUOTA" && (
-                      <p className="mt-2 font-khmer text-[12px] text-amber-200/80">
-                        សេវា AI កំពុងសម្រាកតាមកំណត់អ្នកផ្តល់សេវា៖ {formatTime(cooldownSeconds)}។ វឌ្ឍនភាពដែលបានរក្សាទុកនឹងបន្តក្រោយពេលនេះ។
-                      </p>
-                    )}
                     <div className="mt-2.5 flex flex-wrap gap-2">
-                      <Link href="/settings?setup=1" className="btn btn-soft btn-sm">
+                      <Link href="/settings?setup=1#ai-provider" className="btn btn-soft btn-sm">
                         <RotateCcw size={13} />
-                        <span className="font-khmer">ដាក់/ពិនិត្យ key</span>
+                        <span className="font-khmer">{t("processing", "checkKey")}</span>
                       </Link>
-                      <button onClick={resume} disabled={resuming || cooldownSeconds > 0} className="btn btn-primary btn-sm">
+                      <button onClick={resume} disabled={resuming} className="btn btn-primary btn-sm">
                         {resuming ? (
                           <Loader2 size={13} className="animate-spin" />
                         ) : (
                           <ArrowRight size={13} />
                         )}
-                        <span className="font-khmer">{cooldownSeconds > 0 ? `រង់ចាំ ${formatTime(cooldownSeconds)}` : "បន្តពីជំហានបច្ចុប្បន្ន"}</span>
+                        <span className="font-khmer">{t("processing", "resumeFromCurrent")}</span>
                       </button>
                     </div>
                   </>
@@ -855,7 +1202,17 @@ export default function ProcessingPage() {
               </div>
             )}
 
-            {(isFailed || isCancelled) && error && (
+            {(isFailed || isCancelled) && singleError && (
+              <div className="mt-4 rounded-xl border border-rose-400/25 bg-rose-400/[0.06] px-3.5 py-3">
+                <div className="flex items-center gap-1.5 text-[13px] font-medium text-rose-300">
+                  <TriangleAlert size={13} />
+                  {singleError.title}
+                </div>
+                {renderSingleError()}
+              </div>
+            )}
+
+            {(isFailed || isCancelled) && error && !singleError && (
               <div className="mt-4 rounded-xl border border-rose-400/25 bg-rose-400/[0.06] px-3.5 py-3">
                 <div className="flex items-center gap-1.5 text-[13px] font-medium text-rose-300">
                   <TriangleAlert size={13} />
@@ -911,6 +1268,10 @@ export default function ProcessingPage() {
                 <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.05] px-3 py-2.5 text-center font-khmer text-[12.5px] text-amber-100/80">
                   សូមជ្រើសភាសាខាងលើ ដើម្បីបន្ត
                 </div>
+              ) : isPaused && singleError ? (
+                <div className="rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2.5 text-center font-khmer text-[12.5px] leading-[1.7] text-white/50">
+                  {t("processing", "useErrorBoxAction")}
+                </div>
               ) : isPaused ? (
                 <button onClick={resume} disabled={resuming} className="btn btn-primary w-full">
                   {resuming ? (
@@ -918,7 +1279,7 @@ export default function ProcessingPage() {
                   ) : (
                     <ArrowRight size={15} />
                   )}
-                  <span className="font-khmer">បន្តពីជំហានបច្ចុប្បន្ន</span>
+                  <span className="font-khmer">{t("processing", "resumeFromCurrent")}</span>
                 </button>
               ) : isFailed || isCancelled ? (
                 <button onClick={retry} disabled={retrying} className="btn btn-primary w-full">
@@ -956,9 +1317,8 @@ export default function ProcessingPage() {
                 <div className="text-[11.5px] text-white/30">អ្នកអាចបន្តការងារផ្សេង</div>
               </div>
             </div>
-            <p className="mt-3 font-khmer text-[11.5px] leading-relaxed text-white/40">
-              Job ដំណើរការនៅ backend ដោយឯករាជ្យ។ បិទ browser ហើយត្រឡប់មកវិញ
-              ដើម្បីតាមដានដំណើរការបានគ្រប់ពេល។
+            <p className="mt-3 font-khmer text-[11.5px] leading-[1.7] text-white/40">
+              {t("processing", "jobRunsOnBackend")}
             </p>
           </div>
         </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
   AudioLines,
@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { assetUrl } from "@/lib/api";
 import type { Segment, Speaker } from "@/lib/types";
+import type { TimelineView } from "./TimelineOverview";
 import { cn, formatTime } from "@/lib/utils";
 import { useToast } from "@/components/ToastProvider";
 
@@ -36,9 +37,21 @@ export interface TimelineProps {
   currentTime?: number;
   /** Total timeline length in seconds. Defaults to the max segment end (0 when empty). */
   duration?: number;
-  /** Pixels-per-second scale multiplier (0.5–4). Controlled when provided. */
+  /** Pixels-per-second scale multiplier (0.5–4). Fully controlled (Phase 7):
+   *  the page zoom state is the single source of truth — there is no
+   *  internal zoom state in this component. Defaults to 1. */
   zoom?: number;
   onZoomChange?: (z: number) => void;
+  /** Visible-window reports (Phase 7): called when the scroll viewport
+   *  moves, resizes, or the zoom/total changes, so the overview strip can
+   *  draw the visible window. Reports are quantized to 0.5% steps, so a
+   *  scroll does not re-render the page on every pixel. */
+  onViewportChange?: (view: TimelineView) => void;
+  /** Scroll request from the overview strip (Phase 7): when `nonce`
+   *  changes, the viewport jumps so its left edge is `px` (no smooth
+   *  scrolling — the overview drag needs the viewport to follow the
+   *  pointer immediately). */
+  scrollTo?: { px: number; nonce: number } | null;
   /** String-id alias for onSelect; called alongside onSelect when present. */
   onSelectSegment?: (id: string) => void;
   /** String-id alias for selectedId; takes precedence over selectedId when set. */
@@ -59,8 +72,10 @@ const TRACK_STATE_DEFAULT: TimelineTrackState = {
   captions: false,
 };
 
-/** Fixed decorative bar heights (CSS only — not waveform data) used when no waveform is available. */
-const DECORATIVE_BARS = [0.45, 0.7, 0.3, 0.85, 0.55, 0.95, 0.4, 0.75, 0.5, 0.65, 0.35, 0.8];
+// F26: the old DECORATIVE_BARS rendered fake waveform bars in the A1 Dub
+// track, identical in look to real bars, whenever no waveform existed.
+// They are removed: with no waveform the track renders flat/empty with a
+// "no waveform" hint, so fake audio is never presented as real data.
 
 function TrackToggle({
   active,
@@ -157,6 +172,8 @@ export function Timeline({
   duration: durationProp,
   zoom: zoomProp,
   onZoomChange,
+  onViewportChange,
+  scrollTo,
   onSelectSegment,
   selectedSegmentId = null,
   muted: mutedProp,
@@ -171,7 +188,6 @@ export function Timeline({
   const scrubbingRef = useRef(false);
   const [playing, setPlaying] = useState(false);
   const [localPlayhead, setPlayhead] = useState(0);
-  const [internalZoom, setInternalZoom] = useState(zoomProp ?? 1);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [legendOpen, setLegendOpen] = useState(false);
 
@@ -192,9 +208,13 @@ export function Timeline({
   const displayDuration = durationProp ?? maxEnd;
   const total = Math.max(1, displayDuration, maxEnd);
 
-  // zoom is controlled when the parent passes a zoom prop; otherwise it is
-  // internal state (old callers pass neither zoom nor onZoomChange).
-  const zoomValue = zoomProp ?? internalZoom;
+  // Phase 7 — zoom is fully controlled: the page zoom state is the single
+  // source of truth (the action-bar slider and this header's zoom buttons
+  // both read and write it through onZoomChange). There is no internal
+  // zoom state: the old `internalZoom` (initialized once from the prop and
+  // written by every zoom click, yet never read while controlled) is gone.
+  // Callers that pass no zoom prop get 1x.
+  const zoomValue = zoomProp ?? 1;
 
   const muted: TimelineTrackState = { ...TRACK_STATE_DEFAULT, ...mutedProp };
   const solo: TimelineTrackState = { ...TRACK_STATE_DEFAULT, ...soloProp };
@@ -236,6 +256,53 @@ export function Timeline({
   const pxPerSec = viewportWidth > 0 ? (viewportWidth * zoomValue) / total : 0;
   const contentWidthPx = pxPerSec > 0 ? total * pxPerSec : 0;
 
+  // ── Overview viewport reports (Phase 7) ──────────────────────────────
+  // The overview strip (a sibling in the dock) draws the visible window
+  // from these reports. Reports are quantized: the strip positions the
+  // window in whole percents, so a report goes out only when the window's
+  // left or width moved by >= 0.5% — a scroll must not re-render the
+  // page (and this 2,300-block Timeline) on every pixel.
+  const lastViewportReportRef = useRef<{ leftPct: number; widthPct: number } | null>(null);
+  const scrollReportQueuedRef = useRef(false);
+  const reportViewport = useCallback(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !onViewportChange || pxPerSec <= 0) return;
+    const contentWidth = total * pxPerSec;
+    if (contentWidth <= 0) return;
+    const leftPct = (viewport.scrollLeft / contentWidth) * 100;
+    const widthPct = (viewport.clientWidth / contentWidth) * 100;
+    const last = lastViewportReportRef.current;
+    if (
+      last &&
+      Math.abs(last.leftPct - leftPct) < 0.5 &&
+      Math.abs(last.widthPct - widthPct) < 0.5
+    ) {
+      return;
+    }
+    lastViewportReportRef.current = { leftPct, widthPct };
+    onViewportChange({
+      scrollLeft: viewport.scrollLeft,
+      clientWidth: viewport.clientWidth,
+      contentWidth,
+    });
+  }, [onViewportChange, pxPerSec, total]);
+
+  // Report on resize / zoom / duration change (the window moves even
+  // without a scroll) and after the first measurement.
+  useEffect(() => {
+    reportViewport();
+  }, [reportViewport, viewportWidth]);
+
+  // Scroll the viewport when the overview strip asks (its window drag):
+  // jump straight to the requested left edge — no smooth scrolling, the
+  // viewport must follow the pointer. The scroll event below then
+  // reports the new window back to the page.
+  useEffect(() => {
+    if (!scrollTo) return;
+    const viewport = viewportRef.current;
+    if (viewport) viewport.scrollLeft = scrollTo.px;
+  }, [scrollTo]);
+
   // Position helpers: pixel math once measured, percentage fallback before
   // the first measurement (identical geometry, zoomed coordinate space).
   const leftStyle = (time: number): CSSProperties =>
@@ -266,7 +333,8 @@ export function Timeline({
       ZOOM_MIN,
       Math.min(ZOOM_MAX, Math.round(z / ZOOM_STEP) * ZOOM_STEP)
     );
-    setInternalZoom(clamped);
+    // The clamped value goes to the page (the single source of truth) and
+    // comes back as the zoom prop — this component keeps no copy of it.
     onZoomChange?.(clamped);
   };
 
@@ -368,6 +436,9 @@ export function Timeline({
       return sum / (end - start);
     });
   }, [waveform]);
+  // F26: whether any real waveform data exists at all. When false, the A1
+  // Dub track renders flat/empty — never decorative bars.
+  const hasWaveform = bars.length > 0;
 
   // Slice of the (downsampled) global waveform that falls inside a segment.
   // The global waveform is sampled across the whole timeline, so a segment's
@@ -394,17 +465,201 @@ export function Timeline({
     onSeek?.(time);
   };
 
-  const handleSelectSegment = (segment: Segment) => {
+  // Phase 9 — stable identity: the memoized track blocks below take this
+  // as a dep, so it must not be a fresh closure on every render. `stop`
+  // only touches a ref + setState, so the captured version stays correct.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const handleSelectSegment = useCallback((segment: Segment) => {
     stop();
     onSelect?.(segment.id);
     onSelectSegment?.(String(segment.id));
     onSeek?.(segment.start);
     setPlayhead(segment.start);
-  };
+  }, [onSelect, onSelectSegment, onSeek]);
 
   const speakerColor = (seg: Segment) => speakerMap[seg.speaker_id || ""]?.color || "#34d399";
   const speakerLabel = (seg: Segment) => speakerMap[seg.speaker_id || ""]?.label;
 
+  // ── Phase 9: memoized track blocks ─────────────────────────────
+  // The three tracks mount 3 × segments.length buttons (6,900 at
+  // 2,300 lines). Rebuilding them on every render — the page
+  // re-renders up to 10×/s while the video plays — cost a measured
+  // median 53.6 ms per playhead tick (p95 123.8 ms). The blocks only
+  // depend on the values in the dep lists, so they are memoized: a
+  // playhead tick now only moves the playhead line + header time.
+  // A segment edit still rebuilds them (segments identity changes).
+  // Dep lists name values, not the helper closures (speakerColor /
+  // blockStyle / barsForSegment only read those values), so a cached
+  // block is correct exactly when the values are unchanged.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // V1 Video track — one button per segment.
+  const videoBlocks = useMemo(
+    () =>
+      segments.map((segment) => {
+        const color = speakerColor(segment);
+        const active = selected?.id === segment.id;
+        return (
+          <button
+            key={segment.id}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              handleSelectSegment(segment);
+            }}
+            title={`${segment.idx + 1}. ${speakerLabel(segment) || "តួអង្គ"} · ${formatTime(
+              segment.start
+            )}–${formatTime(segment.end)}`}
+            className="timeline-block absolute top-1.5 bottom-1.5 overflow-hidden text-left"
+            data-active={active}
+            style={{
+              ...blockStyle(segment),
+              background: `linear-gradient(180deg, ${color}${active ? "aa" : "66"}, ${color}22)`,
+              borderColor: `${color}${active ? "dd" : "55"}`,
+              boxShadow: active ? "0 0 0 2px rgba(251,191,36,0.9)" : undefined,
+            }}
+          >
+            {(() => {
+              const w = blockWidthPx(segment);
+              // Narrow blocks show colour only — text at this density
+              // would cram and overlap; details stay in the tooltip.
+              if (w < 26) return null;
+              return (
+                <span className="flex h-full min-w-0 flex-col justify-center gap-0.5 px-1.5 py-1">
+                  <span className="min-w-0 truncate text-[11px] font-semibold text-black/70">
+                    {segment.idx + 1}
+                    {w >= 64 && speakerLabel(segment) ? ` · ${speakerLabel(segment)}` : ""}
+                  </span>
+                  {w >= 120 && (
+                    <span className="line-clamp-2 min-w-0 font-khmer text-[11px] leading-snug text-black/75">
+                      {segment.text_km_final || segment.text_km_draft || segment.text_zh}
+                    </span>
+                  )}
+                </span>
+              );
+            })()}
+          </button>
+        );
+      }),
+    [
+      segments,
+      selected?.id,
+      pxPerSec,
+      total,
+      speakerMap,
+      handleSelectSegment,
+    ],
+  );
+  // A1 Dub track — one button per segment, with its waveform slice.
+  const dubBlocks = useMemo(
+    () =>
+      segments.map((segment) => {
+        const active = selected?.id === segment.id;
+        const segBars = barsForSegment(segment);
+        return (
+          <button
+            key={segment.id}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              handleSelectSegment(segment);
+            }}
+            title={`${segment.idx + 1}. Dub · ${formatTime(segment.start)}–${formatTime(
+              segment.end
+            )}${segBars.length === 0 ? " · គ្មាន waveform" : ""}`}
+            className={cn(
+              "absolute top-1.5 bottom-1.5 overflow-hidden border border-emerald-400/30 bg-emerald-400/15 text-left",
+              dimDub && "opacity-40",
+              active && "ring-2 ring-amber-300"
+            )}
+            style={blockStyle(segment)}
+          >
+            {(() => {
+              const w = blockWidthPx(segment);
+              if (w < 18) return null;
+              return (
+                <span className="flex h-full min-w-0 flex-col px-1 pt-0.5">
+                  <span className="min-w-0 truncate text-[11px] font-semibold text-emerald-100/80">
+                    {segment.idx + 1}
+                  </span>
+                  {w >= 28 && (
+                    <span
+                      className="flex min-h-0 flex-1 items-end gap-[1px] pb-1"
+                      aria-hidden
+                    >
+                      {segBars.length > 0 ? (
+                        segBars.map((peak, i) => (
+                          <span
+                            key={i}
+                            className="flex-1 rounded-sm bg-emerald-300/70"
+                            style={{ height: `${Math.max(8, peak * 100)}%` }}
+                          />
+                        ))
+                      ) : (
+                        // F26: no waveform — flat empty bar, never
+                        // fake decorative bars.
+                        <span className="h-[3px] w-full rounded-sm bg-emerald-300/15" />
+                      )}
+                    </span>
+                  )}
+                </span>
+              );
+            })()}
+          </button>
+        );
+      }),
+    [
+      segments,
+      selected?.id,
+      pxPerSec,
+      total,
+      speakerMap,
+      bars,
+      dimDub,
+      handleSelectSegment,
+    ],
+  );
+  // C1 Captions track — one button per segment.
+  const captionBlocks = useMemo(
+    () =>
+      segments.map((segment) => {
+        const active = selected?.id === segment.id;
+        return (
+          <button
+            key={segment.id}
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              handleSelectSegment(segment);
+            }}
+            title={`${segment.idx + 1}. · ${formatTime(segment.start)}–${formatTime(
+              segment.end
+            )}`}
+            className={cn(
+              "absolute top-1.5 bottom-1.5 overflow-hidden border border-violet-400/30 bg-violet-400/10 text-left",
+              dimCaptions && "opacity-40",
+              active && "ring-2 ring-amber-300"
+            )}
+            style={blockStyle(segment)}
+          >
+            {blockWidthPx(segment) >= 64 && (
+              <span className="flex h-full min-w-0 items-center px-1.5">
+                <span className="min-w-0 truncate font-khmer text-xs leading-snug text-violet-100/85">
+                  {segment.text_km_final || segment.text_km_draft || segment.text_zh}
+                </span>
+              </span>
+            )}
+          </button>
+        );
+      }),
+    [
+      segments,
+      selected?.id,
+      pxPerSec,
+      total,
+      dimCaptions,
+      handleSelectSegment,
+    ],
+  );
   const rowSeekProps = {
     onClick: (event: React.MouseEvent<HTMLDivElement>) => {
       seekFromClientX(event.clientX);
@@ -600,6 +855,16 @@ export function Timeline({
         {/* Right scrollable area: ruler + tracks share one horizontal scroll */}
         <div
           ref={viewportRef}
+          onScroll={() => {
+            // One report per animation frame at most — scroll events fire
+            // far more often than the overview can usefully repaint.
+            if (scrollReportQueuedRef.current) return;
+            scrollReportQueuedRef.current = true;
+            requestAnimationFrame(() => {
+              scrollReportQueuedRef.current = false;
+              reportViewport();
+            });
+          }}
           className="relative min-w-0 flex-1 overflow-auto bg-black/20 [scrollbar-color:rgba(255,255,255,.22)_transparent] [scrollbar-width:thin]"
         >
           <div
@@ -657,112 +922,17 @@ export function Timeline({
 
             {/* V1 Video */}
             <div className="relative h-14 border-b border-white/[0.06]" {...rowSeekProps}>
-              {segments.map((segment) => {
-                const color = speakerColor(segment);
-                const active = selected?.id === segment.id;
-                return (
-                  <button
-                    key={segment.id}
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleSelectSegment(segment);
-                    }}
-                    title={`${segment.idx + 1}. ${speakerLabel(segment) || "តួអង្គ"} · ${formatTime(
-                      segment.start
-                    )}–${formatTime(segment.end)}`}
-                    className="timeline-block absolute top-1.5 bottom-1.5 overflow-hidden text-left"
-                    data-active={active}
-                    style={{
-                      ...blockStyle(segment),
-                      background: `linear-gradient(180deg, ${color}${active ? "aa" : "66"}, ${color}22)`,
-                      borderColor: `${color}${active ? "dd" : "55"}`,
-                      boxShadow: active ? "0 0 0 2px rgba(251,191,36,0.9)" : undefined,
-                    }}
-                  >
-                    {(() => {
-                      const w = blockWidthPx(segment);
-                      // Narrow blocks show colour only — text at this density
-                      // would cram and overlap; details stay in the tooltip.
-                      if (w < 26) return null;
-                      return (
-                        <span className="flex h-full min-w-0 flex-col justify-center gap-0.5 px-1.5 py-1">
-                          <span className="min-w-0 truncate text-[11px] font-semibold text-black/70">
-                            {segment.idx + 1}
-                            {w >= 64 && speakerLabel(segment) ? ` · ${speakerLabel(segment)}` : ""}
-                          </span>
-                          {w >= 120 && (
-                            <span className="line-clamp-2 min-w-0 font-khmer text-[11px] leading-snug text-black/75">
-                              {segment.text_km_final || segment.text_km_draft || segment.text_zh}
-                            </span>
-                          )}
-                        </span>
-                      );
-                    })()}
-                  </button>
-                );
-              })}
+              {videoBlocks}
             </div>
 
             {/* A1 Dub */}
             <div className="relative h-14 border-b border-white/[0.06]" {...rowSeekProps}>
-              {segments.map((segment) => {
-                const active = selected?.id === segment.id;
-                const segBars = barsForSegment(segment);
-                return (
-                  <button
-                    key={segment.id}
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleSelectSegment(segment);
-                    }}
-                    title={`${segment.idx + 1}. Dub · ${formatTime(segment.start)}–${formatTime(
-                      segment.end
-                    )}`}
-                    className={cn(
-                      "absolute top-1.5 bottom-1.5 overflow-hidden border border-emerald-400/30 bg-emerald-400/15 text-left",
-                      dimDub && "opacity-40",
-                      active && "ring-2 ring-amber-300"
-                    )}
-                    style={blockStyle(segment)}
-                  >
-                    {(() => {
-                      const w = blockWidthPx(segment);
-                      if (w < 18) return null;
-                      return (
-                        <span className="flex h-full min-w-0 flex-col px-1 pt-0.5">
-                          <span className="min-w-0 truncate text-[11px] font-semibold text-emerald-100/80">
-                            {segment.idx + 1}
-                          </span>
-                          {w >= 28 && (
-                            <span
-                              className="flex min-h-0 flex-1 items-end gap-[1px] pb-1"
-                              aria-hidden
-                            >
-                              {segBars.length > 0
-                                ? segBars.map((peak, i) => (
-                                    <span
-                                      key={i}
-                                      className="flex-1 rounded-sm bg-emerald-300/70"
-                                      style={{ height: `${Math.max(8, peak * 100)}%` }}
-                                    />
-                                  ))
-                                : DECORATIVE_BARS.map((h, i) => (
-                                    <span
-                                      key={i}
-                                      className="flex-1 rounded-sm bg-emerald-300/25"
-                                      style={{ height: `${h * 100}%` }}
-                                    />
-                                  ))}
-                            </span>
-                          )}
-                        </span>
-                      );
-                    })()}
-                  </button>
-                );
-              })}
+              {!hasWaveform && segments.length > 0 && (
+                <span className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-khmer text-[11px] text-white/35">
+                  គ្មាន waveform — មិនទាន់មានទិន្នន័យរលកសំឡេង
+                </span>
+              )}
+              {dubBlocks}
             </div>
 
             {/* A2 Background — one continuous block, 0…duration */}
@@ -793,36 +963,7 @@ export function Timeline({
 
             {/* C1 Captions */}
             <div className="relative h-12 border-b border-white/[0.06]" {...rowSeekProps}>
-              {segments.map((segment) => {
-                const active = selected?.id === segment.id;
-                return (
-                  <button
-                    key={segment.id}
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      handleSelectSegment(segment);
-                    }}
-                    title={`${segment.idx + 1}. · ${formatTime(segment.start)}–${formatTime(
-                      segment.end
-                    )}`}
-                    className={cn(
-                      "absolute top-1.5 bottom-1.5 overflow-hidden border border-violet-400/30 bg-violet-400/10 text-left",
-                      dimCaptions && "opacity-40",
-                      active && "ring-2 ring-amber-300"
-                    )}
-                    style={blockStyle(segment)}
-                  >
-                    {blockWidthPx(segment) >= 64 && (
-                      <span className="flex h-full min-w-0 items-center px-1.5">
-                        <span className="min-w-0 truncate font-khmer text-xs leading-snug text-violet-100/85">
-                          {segment.text_km_final || segment.text_km_draft || segment.text_zh}
-                        </span>
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+              {captionBlocks}
             </div>
 
             {/* Playhead — one line spanning ruler + all tracks */}

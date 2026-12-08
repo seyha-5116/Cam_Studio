@@ -25,6 +25,13 @@ export interface StageState {
 
 export interface Project {
   id: string;
+  // P5 (P1-P10 contract): real counts from the backend. Optional because
+  // older payloads do not carry them — pages must render the safe
+  // fallback ("កំពុងរង់ចាំ…") instead of "—" after STT.
+  sentence_count?: number | null;
+  speaker_count?: number | null;
+  translated_count?: number | null;
+  total_sentences?: number | null;
   title: string;
   story_title?: string | null;
   story_title_status?: "pending" | "generating" | "ready" | "failed" | "unavailable";
@@ -112,6 +119,28 @@ export interface Chunk {
   error: string | null;
 }
 
+// P3/P4/P6/P7 — job_state contract (backend sibling implements these
+// EXACT fields). All new fields are optional: if the backend omits one,
+// the page renders its safe fallback and never invents a value.
+export type JobErrorCode =
+  | "MISSING_KEY"
+  | "INVALID_KEY"
+  | "RATE_LIMITED"
+  | "QUOTA_EXHAUSTED"
+  | "NETWORK_ERROR"
+  | "MODEL_ERROR"
+  | "UNKNOWN";
+
+export type JobStageStatus = "done" | "running" | "paused" | "waiting" | "failed";
+
+export interface JobStageState {
+  key: string;
+  label_km: string;
+  label_en: string;
+  status: JobStageStatus;
+  elapsed_seconds: number;
+}
+
 export interface JobState {
   project_id: string;
   stage: string;
@@ -120,6 +149,22 @@ export interface JobState {
   error: string | null;
   updated_at: string;
   retry_at?: number | null;
+  // P1-P10 contract fields:
+  overall_pct?: number | null;
+  current_stage_key?: string | null;
+  error_code?: JobErrorCode | null;
+  error_message_km?: string | null;
+  error_message_en?: string | null;
+  provider?: string | null;
+  http_status?: number | null;
+  last_error?: string | null;
+  retry_count?: number | null;
+  cooldown_seconds?: number | null;
+  device?: "cuda" | "cpu" | null;
+  stages?: JobStageState[] | null;
+  realtime_factor?: number | null;
+  eta_seconds?: number | null;
+  needs_attention?: boolean | null;
 }
 
 export interface Speaker {
@@ -168,6 +213,11 @@ export interface ProjectPayload {
   speakers: Speaker[];
   glossary: GlossaryEntry[];
   segment_count: number;
+  // P5: counts may also arrive at the payload top level.
+  sentence_count?: number | null;
+  speaker_count?: number | null;
+  translated_count?: number | null;
+  total_sentences?: number | null;
   flags?: SegmentFlag[];
   chunks?: Chunk[];
   job_state?: JobState | null;
@@ -253,8 +303,10 @@ export interface Settings {
   llm_provider: string;
   llm_model: string;
   gemini_api_key: string;
+  gemini_quota_project: string;
   claude_api_key: string;
   ollama_url: string;
+  nllb_model: string;
   tts_provider: string;
   tts_voice_male: string;
   tts_voice_female: string;
@@ -274,6 +326,8 @@ export interface Settings {
   max_source_mb?: number;
   gemini_api_key_set?: boolean;
   claude_api_key_set?: boolean;
+  // P9: preferred provider order, e.g. ["gemini", "claude", "ollama"].
+  provider_priority?: string[];
 }
 
 export interface ConnectionTest {
@@ -355,6 +409,29 @@ export interface StorageBrowseResult {
   free_bytes: number | null;
 }
 
+// Auto-fix report carried by the backend export job and by the finished
+// export result: what was found, what the AI fixed on its own, and what
+// still needs the user. The export page previously read this defensively
+// (via `as unknown as`) because it was not declared here.
+export interface ExportAutofixAudio {
+  generated?: number;
+  still_missing?: number;
+  // Exact TTS failure reason in Khmer (quota / network / timeout /
+  // voice rejected), plus per-kind failure counts.
+  error?: string | null;
+  failures?: Record<string, number>;
+}
+
+export interface ExportAutofixReport {
+  problems: string[];
+  fixed: string[];
+  still_missing: string[];
+  attempts?: number;
+  audio?: ExportAutofixAudio | null;
+  repair?: { reviewed?: number; changed?: number; remaining?: number } | null;
+  timestamps_fixed?: number;
+}
+
 export interface ExportResult {
   ok: boolean;
   files: ExportFile[];
@@ -363,4 +440,121 @@ export interface ExportResult {
   coverage: number;
   flags: SegmentFlag[];
   zip_url: string | null;
+  autofix?: ExportAutofixReport | null;
+}
+
+// Live export job polled by the export page (`api.exportJob`).
+export interface ExportJob {
+  job_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  phase: string | null;
+  result: ExportResult | null;
+  error: string | null;
+  autofix?: ExportAutofixReport | null;
+}
+
+// Per-line result of one AI repair run (`api.repairTranslationIssues`):
+// which lines were fixed, which the AI passed, and which still need a
+// human (with the exact reason).
+export interface RepairNeed {
+  idx: number;
+  segment_id?: number;
+  kinds?: string[];
+  reason?: string;
+}
+
+export interface RepairDetails {
+  fixed?: Array<{ idx: number }>;
+  passed?: number[];
+  needs_human?: RepairNeed[];
+  skipped?: number;
+}
+
+// Copyright Risk Check (Phase 1): deterministic local assessment from
+// GET /api/projects/{id}/copyright-check. It can never guarantee no
+// copyright strike — dubbing does not remove the original owner's
+// copyright on the footage/audio.
+export type CopyrightRiskLevel = "low" | "medium" | "high";
+
+export interface CopyrightCheckItem {
+  id: string;
+  label_km: string;
+  label_en: string;
+  status: "pass" | "warn" | "fail";
+  detail_km: string;
+}
+
+export interface CopyrightCheck {
+  risk_level: CopyrightRiskLevel;
+  score: number;
+  checks: CopyrightCheckItem[];
+  reasons_km: string[];
+  guidance_km: string[];
+  disclaimer_km: string;
+  project_id: string;
+  title: string | null;
+  source_type: string | null;
+  duration: number | null;
+  rights_confirmed: boolean;
+}
+
+export interface RepairTranslationIssuesResult {
+  ok: boolean;
+  reviewed: number;
+  changed: number;
+  locked: number;
+  remaining: number;
+  reprocess_started: boolean;
+  coverage: number;
+  details?: RepairDetails;
+  reprocess_error?: string;
+}
+
+// ---- P1-P10: resume / retry-stage / providers (contract) ----
+
+/** POST /api/projects/{id}/resume — resumes from the saved step. */
+export interface ResumeResult {
+  ok: boolean;
+  status?: string;
+  resumed_from?: string | null;
+  skipped_stages?: string[] | null;
+}
+
+/** POST /api/projects/{id}/retry-stage {stage} */
+export interface RetryStageResult {
+  ok: boolean;
+  status?: string;
+  stage?: string;
+}
+
+export type ProviderStatus = "connected" | "not_connected" | "error";
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  status: ProviderStatus;
+  key_set?: boolean;
+  model?: string | null;
+  model_used?: string | null;
+  error_code?: JobErrorCode | string | null;
+  message_km?: string | null;
+  latency_ms?: number | null;
+}
+
+export interface ProvidersResponse {
+  providers: ProviderInfo[];
+  priority: string[];
+  active_provider?: string | null;
+}
+
+/** POST /api/settings/providers/test {provider} */
+export interface ProviderTestResult {
+  ok: boolean;
+  status: ProviderStatus;
+  error_code?: JobErrorCode | string | null;
+  message_km: string;
+  model_used: string | null;
+  latency_ms: number | null;
+  provider?: string;
+  resumed_count?: number;
 }

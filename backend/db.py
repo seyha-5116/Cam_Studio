@@ -172,6 +172,27 @@ CREATE TABLE IF NOT EXISTS job_state (
     updated_at TEXT NOT NULL
 );
 
+-- P1/P2: one checkpoint row per translated batch. A batch is "done" only
+-- when its translations are persisted in segments; on resume, done
+-- batches are skipped without calling the provider again. source_hash
+-- covers source text + provider + model + prompt version, so a changed
+-- prompt or model invalidates the checkpoint instead of reusing stale text.
+CREATE TABLE IF NOT EXISTS translate_batches (
+    project_id TEXT NOT NULL,
+    batch_index INTEGER NOT NULL,
+    start_idx INTEGER NOT NULL,
+    end_idx INTEGER NOT NULL,
+    segment_count INTEGER NOT NULL DEFAULT 0,
+    source_hash TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'done',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, batch_index)
+);
+
 CREATE TABLE IF NOT EXISTS stage_timings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT NOT NULL,
@@ -210,6 +231,13 @@ PROJECT_COLUMNS = {
     "story_title": "TEXT",
     "story_title_status": "TEXT NOT NULL DEFAULT 'pending'",
     "story_title_error": "TEXT",
+    # P5: counts persisted on the project row so the API can return them
+    # without counting segments on every poll — and never returns null/"—"
+    # after STT completes. Refreshed by refresh_project_counts().
+    "sentence_count": "INTEGER NOT NULL DEFAULT 0",
+    "speaker_count": "INTEGER NOT NULL DEFAULT 0",
+    "translated_count": "INTEGER NOT NULL DEFAULT 0",
+    "total_sentences": "INTEGER NOT NULL DEFAULT 0",
 }
 
 SEGMENT_COLUMNS = {
@@ -220,6 +248,25 @@ SEGMENT_COLUMNS = {
 
 JOB_STATE_COLUMNS = {
     "retry_at": "REAL",
+    # P3/P6: exactly one error_code at a time + the context the UI needs.
+    "error_code": "TEXT",
+    "provider": "TEXT",
+    "http_status": "INTEGER",
+    "last_error": "TEXT",
+    "retry_count": "INTEGER NOT NULL DEFAULT 0",
+    "cooldown_seconds": "INTEGER NOT NULL DEFAULT 0",
+    # P6/P7: device + realtime performance, persisted per job.
+    "device": "TEXT",
+    "realtime_factor": "REAL",
+    "eta_seconds": "INTEGER",
+    # Full serialised job_state object (stages[] etc.) for crash-safe resume.
+    "state_json": "TEXT",
+}
+
+# P6/P7: realtime performance per stage timing row.
+STAGE_TIMING_COLUMNS = {
+    "duration_processed": "REAL",
+    "realtime_factor": "REAL",
 }
 
 
@@ -236,6 +283,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in JOB_STATE_COLUMNS.items():
         if name not in job_existing:
             conn.execute(f"ALTER TABLE job_state ADD COLUMN {name} {ddl}")
+    timing_existing = {row["name"] for row in conn.execute("PRAGMA table_info(stage_timings)").fetchall()}
+    for name, ddl in STAGE_TIMING_COLUMNS.items():
+        if name not in timing_existing:
+            conn.execute(f"ALTER TABLE stage_timings ADD COLUMN {name} {ddl}")
 
 
 def init_db() -> None:
@@ -251,22 +302,30 @@ def record_stage_timing(
     started_at: float,
     ended_at: float,
     items_done: int | None = None,
+    *,
+    duration_processed: float | None = None,
+    realtime_factor: float | None = None,
 ) -> None:
     duration = max(0.0, ended_at - started_at)
     rate = (items_done / duration) if items_done is not None and duration > 0 else None
+    if realtime_factor is None and duration_processed is not None and duration > 0:
+        realtime_factor = duration_processed / duration
     with connect() as conn:
         conn.execute(
             """INSERT INTO stage_timings
-               (project_id, stage, started_at, ended_at, duration_seconds, items_done, items_per_second)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (project_id, stage, started_at, ended_at, duration, items_done, rate),
+               (project_id, stage, started_at, ended_at, duration_seconds, items_done, items_per_second,
+                duration_processed, realtime_factor)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (project_id, stage, started_at, ended_at, duration, items_done, rate,
+             duration_processed, realtime_factor),
         )
 
 
 def get_stage_timings(project_id: str) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
-            "SELECT stage, started_at, ended_at, duration_seconds, items_done, items_per_second "
+            "SELECT stage, started_at, ended_at, duration_seconds, items_done, items_per_second, "
+            "duration_processed, realtime_factor "
             "FROM stage_timings WHERE project_id = ? ORDER BY id",
             (project_id,),
         ).fetchall()
@@ -387,8 +446,11 @@ def delete_project(project_id: str) -> None:
         conn.execute("DELETE FROM chunks WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM segment_flags WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM stage_timings WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM translate_batches WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM segment_versions WHERE segment_id IN (SELECT id FROM segments WHERE project_id = ?)", (project_id,))
         conn.execute("DELETE FROM job_state WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM flag_exemptions WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM repair_review WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
@@ -568,10 +630,17 @@ def set_glossary(project_id: str, entries: list[dict[str, str]]) -> list[dict[st
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #
+# Models that must never survive as the stored llm_model: gemini-3.5-flash-lite
+# was the old default, gemini-2.0-flash 404s for John's key, and "" means no
+# model was ever chosen. Any of them is replaced by gemini-3.7-flash (verified
+# working for John's key) on first read — see get_settings().
+LEGACY_LLM_MODELS = {"gemini-3.5-flash-lite", "gemini-2.0-flash", ""}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "llm_provider": "demo",
-    "llm_model": "gemini-3.5-flash-lite",
+    "llm_model": "gemini-3.7-flash",
     "gemini_api_key": "",
+    "gemini_quota_project": "",
     "claude_api_key": "",
     "ollama_url": "http://127.0.0.1:11434",
     "tts_provider": "edge",
@@ -589,6 +658,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "llm_burst": 3,
     "llm_retries": 4,
     "llm_cache": True,
+    # P1: configurable provider fallback order (Gemini first, Ollama second,
+    # keyed providers only when a key is configured). P9: per-provider keys
+    # (server-side only, never returned in full) and models.
+    "provider_order": ["gemini", "ollama", "nllb", "claude", "groq", "openrouter"],
+    "groq_api_key": "",
+    "openrouter_api_key": "",
+    "claude_model": "claude-sonnet-4-5",
+    "ollama_model": "qwen2.5:7b",
+    "groq_model": "llama-3.3-70b-versatile",
+    "openrouter_model": "meta-llama/llama-3.3-70b-instruct:free",
+    # P7: performance settings (read by separate.py / stt.py / translate.py).
+    "chunk_seconds": 300,
+    "chunk_overlap": 5,
+    "fast_draft": False,
+    "light_separation": False,
+    "llm_batch_size": 40,
     "temp_dir": os.getenv("KHMERDUB_TEMP_DIR") or str(Path(tempfile.gettempdir()) / "khmerdub"),
     "delete_after_download": True,
     "retention_hours": 24,
@@ -606,6 +691,18 @@ def get_settings() -> dict[str, Any]:
             settings[key] = json.loads(value)
         except (json.JSONDecodeError, TypeError):
             settings[key] = value
+    # One-time migration for existing installs: get_settings() returns the
+    # value already stored in SQLite, so changing DEFAULT_SETTINGS alone
+    # would do nothing for John. A stored legacy/empty model is replaced
+    # with gemini-3.7-flash and persisted, so later reads (and any code
+    # reading the DB directly) see the working model.
+    if settings.get("llm_model") in LEGACY_LLM_MODELS:
+        settings["llm_model"] = "gemini-3.7-flash"
+        with connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                ("llm_model", json.dumps("gemini-3.7-flash", ensure_ascii=False)),
+            )
     return settings
 
 
@@ -616,7 +713,176 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
                 (key, json.dumps(value, ensure_ascii=False)),
             )
+    # P9: saving must migrate a stored legacy model immediately, so a
+    # Test run right after Save can never use the old model.
+    migrate_stored_models()
     return get_settings()
+
+
+def migrate_stored_models() -> bool:
+    """Replace any stored legacy Gemini model with gemini-3.7-flash.
+
+    Called on backend startup, on settings save, and before every
+    provider test (P9). Returns True when a value was actually migrated.
+    ``get_settings()`` already migrates on read; this persists the fix for
+    any code that reads the settings table directly.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'llm_model'"
+        ).fetchone()
+    if row is None:
+        return False
+    try:
+        stored = json.loads(row["value"])
+    except (json.JSONDecodeError, TypeError):
+        stored = row["value"]
+    if stored not in LEGACY_LLM_MODELS:
+        return False
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+            ("llm_model", json.dumps("gemini-3.7-flash", ensure_ascii=False)),
+        )
+    return True
+
+
+def mask_key_hint(api_key: str | None) -> str:
+    """Masked hint for a stored key (never the full key): ``••••abcd``."""
+    key = (api_key or "").strip()
+    if not key:
+        return ""
+    return "••••" + key[-4:]
+
+
+def get_provider_settings() -> dict[str, Any]:
+    """Per-provider settings for the API (P9). Keys are NEVER returned —
+    only ``key_set`` (bool) and ``key_hint`` (masked, last 4 chars).
+
+    ``providers`` is a list in priority order — that is the shape the
+    Settings page (``ProvidersResponse`` in lib/types.ts) expects. The
+    ``order`` key is kept for backwards compatibility.
+    """
+    settings = get_settings()
+    order = settings.get("provider_order") or ["gemini", "ollama", "nllb", "claude", "groq", "openrouter"]
+    by_id: dict[str, Any] = {}
+    for provider, key_name, model_key in (
+        ("gemini", "gemini_api_key", "llm_model"),
+        ("claude", "claude_api_key", "claude_model"),
+        ("ollama", None, "ollama_model"),
+        ("nllb", None, "nllb_model"),
+        ("groq", "groq_api_key", "groq_model"),
+        ("openrouter", "openrouter_api_key", "openrouter_model"),
+    ):
+        key = settings.get(key_name) if key_name else ""
+        by_id[provider] = {
+            "id": provider,
+            "enabled": provider in order,
+            "priority": order.index(provider) + 1 if provider in order else None,
+            "model": settings.get(model_key) or "",
+            "key_set": bool(key),
+            "key_hint": mask_key_hint(key),
+        }
+    by_id["ollama"]["url"] = settings.get("ollama_url") or "http://127.0.0.1:11434"
+    providers = [by_id[name] for name in order if name in by_id]
+    providers += [by_id[name] for name in by_id if name not in order]
+    active = settings.get("llm_provider") or (order[0] if order else "gemini")
+    return {
+        "providers": providers,
+        "priority": list(order),
+        "order": list(order),
+        "active_provider": active,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# P5 counts + P1/P2 translate-batch checkpoints
+# --------------------------------------------------------------------------- #
+def refresh_project_counts(project_id: str) -> dict[str, int]:
+    """Recompute sentence/speaker/translated counts from the DB and persist
+    them on the project row. Call after STT/diarization and after Translate
+    so the API never returns null/"—" once STT has completed."""
+    with connect() as conn:
+        sentence_count = conn.execute(
+            "SELECT COUNT(*) FROM segments WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        speaker_count = conn.execute(
+            "SELECT COUNT(*) FROM speakers WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        translated_count = conn.execute(
+            "SELECT COUNT(*) FROM segments WHERE project_id = ? "
+            "AND TRIM(COALESCE(text_km_draft, '')) != ''",
+            (project_id,),
+        ).fetchone()[0]
+    counts = {
+        "sentence_count": int(sentence_count),
+        "speaker_count": int(speaker_count),
+        "translated_count": int(translated_count),
+        "total_sentences": int(sentence_count),
+    }
+    update_project(project_id, **counts)
+    return counts
+
+
+def save_translate_batch(
+    project_id: str,
+    batch_index: int,
+    *,
+    start_idx: int,
+    end_idx: int,
+    segment_count: int,
+    source_hash: str,
+    provider: str,
+    model: str,
+    prompt_version: str,
+) -> None:
+    """Checkpoint one finished translate batch (P1/P2). Called AFTER the
+    batch's translations are persisted in segments."""
+    ts = now()
+    with connect() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO translate_batches
+               (project_id, batch_index, start_idx, end_idx, segment_count,
+                source_hash, provider, model, prompt_version, status,
+                created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'done', ?, ?)""",
+            (
+                project_id, batch_index, start_idx, end_idx, segment_count,
+                source_hash, provider, model, prompt_version, ts, ts,
+            ),
+        )
+
+
+def get_translate_batches(project_id: str) -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM translate_batches WHERE project_id = ? ORDER BY batch_index",
+            (project_id,),
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]  # type: ignore[misc]
+
+
+def completed_translate_batch_indices(
+    project_id: str, *, source_hashes: dict[int, str] | None = None
+) -> set[int]:
+    """Batch indices already checkpointed as done.
+
+    When ``source_hashes`` is given, a checkpoint only counts when its
+    stored hash matches (a changed prompt/model invalidates it)."""
+    done: set[int] = set()
+    for batch in get_translate_batches(project_id):
+        if batch.get("status") != "done":
+            continue
+        idx = int(batch["batch_index"])
+        if source_hashes is not None and source_hashes.get(idx) != batch.get("source_hash"):
+            continue
+        done.add(idx)
+    return done
+
+
+def clear_translate_batches(project_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM translate_batches WHERE project_id = ?", (project_id,))
 
 # --------------------------------------------------------------------------- #
 # Chunks / resumable job state
@@ -667,6 +933,24 @@ def set_job_state(project_id: str, **fields: Any) -> None:
             f"INSERT OR REPLACE INTO job_state ({', '.join(columns)}) VALUES ({placeholders})",
             [project_id] + list(fields.values()),
         )
+
+
+def clear_rate_limit_cooldowns() -> int:
+    """Clear stored provider-quota cooldowns (retry_at) on all jobs.
+
+    Called when the user saves a different API key or switches the active
+    provider: the quota situation changed, so a cooldown Google set for
+    the OLD key (e.g. a 429 retryDelay of many hours) must not keep
+    blocking Resume. Only retry_at is cleared; stage progress, error
+    text and everything else stay as they were. Returns how many jobs
+    were cleared.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE job_state SET retry_at = NULL, cooldown_seconds = 0 "
+            "WHERE retry_at IS NOT NULL OR cooldown_seconds > 0"
+        )
+        return cur.rowcount
 
 
 # --------------------------------------------------------------------------- #

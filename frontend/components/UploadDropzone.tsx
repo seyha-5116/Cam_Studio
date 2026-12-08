@@ -17,9 +17,22 @@ export function isSupportedUploadFile(file: File): boolean {
   );
 }
 
-export function validateUploadFile(file: File): string | null {
-  if (file.size > MAX_UPLOAD_BYTES) {
-    return "ឯកសារធំពេក។ ទំហំអតិបរមា 4GB។";
+// F24: size cap honouring settings.max_source_mb (0 = unlimited).
+// `maxMb` defaults to the 4 GB cap when omitted; pass the settings value
+// from the caller (e.g. settings.max_source_mb) to apply the user's limit.
+export function maxUploadBytes(maxMb?: number): number {
+  if (maxMb === 0) return Number.POSITIVE_INFINITY;
+  if (typeof maxMb === "number" && Number.isFinite(maxMb) && maxMb > 0) {
+    return maxMb * 1024 * 1024;
+  }
+  return MAX_UPLOAD_BYTES;
+}
+
+export function validateUploadFile(file: File, maxMb?: number): string | null {
+  if (file.size > maxUploadBytes(maxMb)) {
+    const limitLabel =
+      maxMb === 0 ? "គ្មានកំណត់។" : maxMb === undefined ? "អតិបរមា 4GB។" : `អតិបរមា ${maxMb}MB។`;
+    return `ឯកសារធំពេក។ ទំហំ${limitLabel}`;
   }
   if (!isSupportedUploadFile(file)) {
     return "ប្រភេទឯកសារមិនគាំទ្រ។ សូមជ្រើស MP4, MOV, MKV, MP3, M4A ឬ FLV។";
@@ -27,12 +40,50 @@ export function validateUploadFile(file: File): string | null {
   return null;
 }
 
+// F23: magic-byte check — a `.txt` renamed to `.mp4` must not pass.
+// Reads only the first 16 bytes. Returns an error string when the content
+// does not match any known video/audio signature, or null when it matches.
+// The server-side signature check remains the authority; this only gives
+// the user an early, clear error before upload.
+export async function validateUploadFileSignature(file: File): Promise<string | null> {
+  if (file.size === 0) {
+    return "ឯកសារនេះទទេ។ សូមជ្រើសឯកសារវីដេអូ ឬអូឌីយ៉ូពិត។";
+  }
+  let head: Uint8Array;
+  try {
+    const buffer = await file.slice(0, 16).arrayBuffer();
+    head = new Uint8Array(buffer);
+  } catch {
+    // If the bytes cannot be read, do not block the pick — the server
+    // will validate the content on upload.
+    return null;
+  }
+  const ascii = (start: number, length: number) =>
+    String.fromCharCode(...head.slice(start, start + length));
+  const isMp4Family = head.length >= 8 && ascii(4, 4) === "ftyp";
+  const isWebmMkv =
+    head.length >= 4 &&
+    head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+  const isAvi =
+    head.length >= 12 && ascii(0, 4) === "RIFF" && ascii(8, 4) === "AVI ";
+  const isMp3 =
+    (head.length >= 3 && ascii(0, 3) === "ID3") ||
+    (head.length >= 2 && head[0] === 0xff && (head[1] & 0xe0) === 0xe0);
+  const isFlv = head.length >= 3 && ascii(0, 3) === "FLV";
+  if (isMp4Family || isWebmMkv || isAvi || isMp3 || isFlv) return null;
+  return "ឯកសារនេះមិនមែនជាវីដេអូ ឬអូឌីយ៉ូពិតទេ (ទោះបី extension ត្រឹមត្រូវក៏ដោយ)។ សូមជ្រើសឯកសារ MP4, MOV, MKV, MP3, M4A ឬ FLV ពិត។";
+}
+
 export function UploadDropzone({
   file,
   onFile,
+  // F24: optional per-settings cap in MB (0 = unlimited). When omitted
+  // the 4 GB default applies. Callers should pass settings.max_source_mb.
+  maxMb,
 }: {
   file: File | null;
   onFile: (file: File | null) => void;
+  maxMb?: number;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -46,12 +97,12 @@ export function UploadDropzone({
     inputRef.current.click();
   };
 
-  const pick = (next: File | null) => {
+  const pick = async (next: File | null) => {
     if (!next) {
       setError(null);
       return onFile(null);
     }
-    const problem = validateUploadFile(next);
+    const problem = validateUploadFile(next, maxMb) ?? (await validateUploadFileSignature(next));
     if (problem) {
       setError(problem);
       toast("error", problem, "ឯកសារមិនត្រឹមត្រូវ");
@@ -63,7 +114,7 @@ export function UploadDropzone({
 
   const pickFiles = (files: FileList | null) => {
     if (!files || files.length === 0) {
-      pick(null);
+      void pick(null);
       return;
     }
     if (files.length > 1) {
@@ -72,8 +123,11 @@ export function UploadDropzone({
       toast("error", problem, "ឯកសារមិនត្រឹមត្រូវ");
       return;
     }
-    pick(files[0]);
+    void pick(files[0]);
   };
+
+  const maxLabel =
+    maxMb === 0 ? "គ្មានកំណត់ទំហំ" : `អតិបរមា ${maxMb ?? 4096}MB`;
 
   return (
     <div>
@@ -125,9 +179,10 @@ export function UploadDropzone({
                 {file.name}
               </div>
               <div className="mt-0.5 text-[11px] text-white/35">{formatBytes(file.size)} • រួចរាល់</div>
-              <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/10">
-                <div className="h-full w-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400" />
-              </div>
+              {/* F25: the permanently-full progress bar was removed — there
+                  is no upload in progress at this point, so a full bar
+                  was misleading. Real upload progress (when an upload
+                  runs) should be rendered here with a real percent. */}
             </div>
             <button
               onClick={(event) => {
@@ -143,7 +198,7 @@ export function UploadDropzone({
             <button
               onClick={(event) => {
                 event.stopPropagation();
-                pick(null);
+                void pick(null);
                 if (inputRef.current) inputRef.current.value = "";
               }}
               className="btn btn-ghost btn-icon btn-sm shrink-0"
@@ -185,7 +240,7 @@ export function UploadDropzone({
           </div>
         )}
         <span className="absolute bottom-3 right-4 text-[9px] uppercase tracking-[0.18em] text-white/20">
-          អតិបរមា 4GB
+          {maxLabel}
         </span>
       </div>
       {error && (

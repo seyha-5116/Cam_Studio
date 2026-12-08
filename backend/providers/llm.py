@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from providers import llm_claude, llm_gemini, llm_ollama
+from providers import llm_claude, llm_gemini, llm_nllb, llm_ollama, provider_registry
 from providers.llm_errors import LLMError
 
 import httpx
@@ -19,8 +19,8 @@ DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 CACHE_DIR = DATA_DIR / "llm_cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_RPM = {"gemini": 12.0, "claude": 40.0, "ollama": 120.0}
-DEFAULT_BURST = {"gemini": 3, "claude": 5, "ollama": 8}
+DEFAULT_RPM = {"gemini": 12.0, "claude": 40.0, "ollama": 120.0, "nllb": 120.0}
+DEFAULT_BURST = {"gemini": 3, "claude": 5, "ollama": 8, "nllb": 2}
 
 _BUCKETS: dict[str, dict[str, float]] = {}
 
@@ -47,7 +47,7 @@ def _shared_client(provider: str) -> httpx.AsyncClient:
 
 
 def _model(settings: dict[str, Any]) -> str:
-    return str(settings.get("llm_model") or "gemini-3.5-flash-lite")
+    return str(settings.get("llm_model") or "gemini-3.7-flash")
 
 
 def _cache_path(prompt: str, system: str | None, settings: dict[str, Any]) -> Path:
@@ -110,27 +110,19 @@ async def _acquire(provider: str, settings: dict[str, Any]) -> None:
 
 async def _call(prompt: str, system: str | None, settings: dict[str, Any]) -> str | None:
     provider = (settings.get("llm_provider") or "demo").lower()
-    model = _model(settings)
-    client = _shared_client(provider)
-    if provider == "gemini" and settings.get("gemini_api_key"):
-        return await llm_gemini.complete(
-            prompt, system, api_key=settings["gemini_api_key"], model=model,
-            client=client,
-        )
-    if provider == "claude" and settings.get("claude_api_key"):
-        return await llm_claude.complete(
-            prompt, system, api_key=settings["claude_api_key"], model=model,
-            client=client,
-        )
-    if provider == "ollama":
-        return await llm_ollama.complete(
-            prompt,
-            system,
-            base_url=settings.get("ollama_url", "http://127.0.0.1:11434"),
-            model=model,
-            client=client,
-        )
-    return None
+    return await _call_for(provider, prompt, system, settings)
+
+
+async def _call_for(
+    provider: str, prompt: str, system: str | None, settings: dict[str, Any]
+) -> str | None:
+    """One call to one named provider (P1 fallback target)."""
+    # NLLB makes no HTTP calls (local model), so it needs no shared client:
+    # building one would pointlessly fail on machines with a broken proxy env.
+    client = None if provider == "nllb" else _shared_client(provider)
+    return await provider_registry.call_provider(
+        provider, prompt, system, settings, client=client
+    )
 
 
 def _backoff(attempt: int, exc: LLMError) -> float:
@@ -154,61 +146,107 @@ async def complete(
     *,
     retries: int | None = None,
 ) -> str | None:
-    """Call the provider. Raises LLMError only after retries are exhausted."""
-    if not is_live(settings):
+    """Call the provider, falling back automatically (P1).
+
+    Tries providers in the configured fallback order (Gemini first,
+    Ollama second, keyed providers after). On 429/quota/timeout the
+    failing provider is put on cooldown and the next one is tried.
+    Raises LLMError only after every configured provider is exhausted;
+    the raised error carries ``.provider`` and ``.error_code`` for the
+    job's single error_code (P3). Raises a missing-key LLMError when no
+    provider is configured at all — callers must not mistake that for a
+    rate limit. Returns None only for the demo engine (no live provider
+    selected), preserving the old demo behaviour.
+    """
+    if not is_live(settings) and not provider_registry.has_any_provider(settings):
         return None
+    if not _any_live(settings):
+        raise LLMError(
+            "auth",
+            "មិនទាន់មាន API key សម្រាប់ AI provider ណាមួយទេ។",
+            missing_key=True,
+        )
     cached = _cache_get(prompt, system, settings)
     if cached:
         return cached
-    provider = (settings.get("llm_provider") or "demo").lower()
     attempts = int(settings.get("llm_retries") or retries or 4)
-    last: LLMError | None = None
-    for attempt in range(max(1, attempts)):
-        try:
-            await _acquire(provider, settings)
-            reply = await _call(prompt, system, settings)
-            if not reply:
-                raise LLMError("empty", "Provider ឆ្លើយតបទទេ។")
-            _cache_put(prompt, system, settings, reply)
-            return reply
-        except LLMError as exc:
-            last = exc
-            if (
-                exc.kind == "rate_limit"
-                and exc.retry_after is not None
-                and exc.retry_after > 60
-            ):
-                # Long provider cooldowns should be surfaced as a paused job;
-                # keeping a stage marked "running" for several minutes looks
-                # like a deadlock and cannot make the provider answer sooner.
-                raise LLMError(
-                    "quota",
-                    "Provider requested a long rate-limit cooldown.",
-                    retry_after=exc.retry_after,
-                    status=exc.status,
-                ) from exc
-            if exc.kind in {"auth", "model"}:
-                raise
-            # A provider supplied Retry-After delay should be honored once.
-            # If the very next call is still throttled, pause the job and keep
-            # progress instead of accumulating several long silent sleeps.
-            if exc.kind in {"quota", "rate_limit"} and attempt >= 1:
-                raise
-            if attempt >= attempts - 1:
-                raise
-            await asyncio.sleep(_backoff(attempt, exc))
-        except Exception as exc:  # defensive: unexpected provider bug
-            last = LLMError("unknown", str(exc))
-            if attempt >= attempts - 1:
-                raise last
-            await asyncio.sleep(_backoff(attempt, last))
-    raise last or LLMError("unknown", "LLM បរាជ័យ។")
+    order = provider_registry.ordered_providers(settings)
+    # The explicitly selected provider (if configured) always goes first,
+    # then the rest of the fallback order.
+    selected = (settings.get("llm_provider") or "demo").lower()
+    if selected in order:
+        order = [selected] + [p for p in order if p != selected]
+    errors: list[LLMError] = []
+    for provider in order:
+        if provider_registry.is_cooling_down(provider):
+            continue
+        provider_settings = dict(settings)
+        if provider != selected:
+            provider_settings["llm_provider"] = provider
+        last: LLMError | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                await provider_registry.acquire(provider, settings)
+                reply = await _call_for(provider, prompt, system, provider_settings)
+                if not reply:
+                    raise LLMError("empty", "Provider ឆ្លើយតបទទេ។", provider=provider)
+                _cache_put(prompt, system, provider_settings, reply)
+                return reply
+            except LLMError as exc:
+                last = exc
+                if exc.provider is None:
+                    exc.provider = provider
+                if exc.kind in {"quota", "rate_limit"}:
+                    # Honour Retry-After, cool this provider down, and try
+                    # the next provider instead of sleeping through the
+                    # whole cooldown when a fallback exists.
+                    retry_after = exc.retry_after or 60.0
+                    provider_registry.record_cooldown(provider, retry_after)
+                    break
+                if exc.kind in {"auth", "model"}:
+                    # Wrong key / unknown model for this provider: another
+                    # provider may still work. Remember and move on.
+                    break
+                if exc.kind == "network" and attempt >= min(attempts, 4) - 1:
+                    # Give transient 503s and transport failures a bounded
+                    # exponential-backoff window before trying fallbacks.
+                    break
+                if attempt >= attempts - 1:
+                    break
+                await asyncio.sleep(_backoff(attempt, exc))
+            except Exception as exc:  # defensive: unexpected provider bug
+                last = LLMError("unknown", str(exc), provider=provider)
+                if attempt >= attempts - 1:
+                    break
+                await asyncio.sleep(_backoff(attempt, last))
+        if last is not None:
+            errors.append(last)
+    if not errors:
+        raise LLMError("unknown", "LLM បរាជ័យ។")
+    # Prefer surfacing a rate-limit/quota error (it tells the user to wait)
+    # over an auth/network error from a fallback that was only tried second.
+    for preferred in ("rate_limit", "quota"):
+        for err in errors:
+            if err.kind == preferred:
+                raise err
+    # A missing key anywhere means "no usable provider": surface that
+    # instead of a downstream network error from trying Ollama while it
+    # is not running.
+    for err in errors:
+        if err.kind == "auth" and err.missing_key:
+            raise err
+    raise errors[0]
 
 
 async def test_connection(settings: dict[str, Any]) -> dict[str, Any]:
-    """Tiny real call. Returns ok/latency or a Khmer error kind."""
+    """Tiny real call. Returns ok/latency or a Khmer error kind.
+
+    P9: callers must pass FRESHLY re-read settings (db.get_settings()
+    after any save + migrate_stored_models()) — this function never
+    caches a key or model, so a changed key is tested, not the old one.
+    """
     provider = (settings.get("llm_provider") or "demo").lower()
-    model = _model(settings)
+    model = provider_registry.model_for(provider, settings)
     if provider == "demo":
         return {
             "ok": False,
@@ -238,6 +276,9 @@ async def test_connection(settings: dict[str, Any]) -> dict[str, Any]:
                 base_url=settings.get("ollama_url") or "http://127.0.0.1:11434",
                 model=model, timeout=20,
             )
+        elif provider == "nllb":
+            # Local model: translate one Chinese line and check Khmer output.
+            reply = await llm_nllb.test(settings)
         else:
             raise LLMError("unknown", "provider មិនស្គាល់")
         latency = int((time.perf_counter() - started) * 1000)
@@ -283,25 +324,59 @@ def _khmer_error(kind: str, detail: str) -> str:
 
 
 def is_live(settings: dict[str, Any]) -> bool:
+    """True when an AI provider could answer right now.
+
+    This used to check only the *active* provider, so a saved Gemini key
+    was invisible while the provider selector still said Demo (or Ollama
+    while Ollama was down): every screen kept reporting "no API key" even
+    though Translate itself already falls back across providers (P1).
+    The active provider is checked first; a key saved for any other
+    provider (or a reachable Ollama) counts too, so the status signal
+    finally agrees with what Translate can actually do.
+    """
     provider = (settings.get("llm_provider") or "demo").lower()
     if provider == "gemini":
-        return bool(settings.get("gemini_api_key"))
-    if provider == "claude":
-        return bool(settings.get("claude_api_key"))
-    if provider == "ollama":
-        url = settings.get("ollama_url") or "http://127.0.0.1:11434"
-        try:
-            from urllib.parse import urlparse
-            import socket
+        if settings.get("gemini_api_key"):
+            return True
+    elif provider == "claude":
+        if settings.get("claude_api_key"):
+            return True
+    elif provider in {"groq", "openrouter"}:
+        if settings.get(f"{provider}_api_key"):
+            return True
+    elif provider == "ollama":
+        if _ollama_reachable(settings):
+            return True
+    elif provider == "nllb":
+        if llm_nllb.is_available():
+            return True
+    return _any_live(settings)
 
-            parsed = urlparse(url)
-            host = parsed.hostname or "127.0.0.1"
-            port = parsed.port or 11434
-            with socket.create_connection((host, port), timeout=0.35):
-                return True
-        except Exception:
-            return False
-    return False
+
+def _ollama_reachable(settings: dict[str, Any]) -> bool:
+    url = settings.get("ollama_url") or "http://127.0.0.1:11434"
+    try:
+        from urllib.parse import urlparse
+        import socket
+
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 11434
+        with socket.create_connection((host, port), timeout=0.35):
+            return True
+    except Exception:
+        return False
+
+
+def _any_live(settings: dict[str, Any]) -> bool:
+    """True when at least one configured provider could answer right now:
+    any keyed provider with a key, or a reachable Ollama."""
+    for provider in ("gemini", "claude", "groq", "openrouter"):
+        if settings.get(f"{provider}_api_key"):
+            return True
+    if (settings.get("llm_provider") or "").lower() == "nllb" and llm_nllb.is_available():
+        return True
+    return _ollama_reachable(settings)
 
 
 def repair_json(text: str) -> Any:

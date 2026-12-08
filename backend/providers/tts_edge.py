@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -68,7 +69,22 @@ def _retry_after_from(exc: BaseException) -> float | None:
                     try:
                         return max(0.0, float(value))
                     except (TypeError, ValueError):
+                        pass
+                    # Retry-After may also be an HTTP-date (RFC 7231
+                    # §7.1.3): return the seconds until that moment.
+                    try:
+                        from email.utils import parsedate_to_datetime
+
+                        dt = parsedate_to_datetime(str(value))
+                    except (TypeError, ValueError, OverflowError):
                         return None
+                    if dt is None:
+                        return None
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return max(
+                        0.0, (dt - datetime.now(timezone.utc)).total_seconds()
+                    )
         match = _RETRY_AFTER_RE.search(str(getattr(source, "detail", "") or "") or str(source))
         if match:
             try:

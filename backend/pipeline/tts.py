@@ -12,7 +12,7 @@ from typing import Any
 import config
 from db import (
     add_flag,
-    clear_segment_flags,
+    clear_segment_flags_by_kind,
     get_segments,
     get_settings,
     get_speakers,
@@ -218,6 +218,20 @@ async def _edge_attempts(
         if ok:
             return True, None
         last_error = getattr(tts_edge, "last_error", None)
+        if isinstance(last_error, TTSRateLimitError) or (
+            last_error is not None and getattr(last_error, "kind", None) == "rate_limited"
+        ):
+            # Rate limit / dead quota: never retry here. Retrying a 429 up
+            # to 5 times with up-to-120s backoffs hammers a dead quota and
+            # delays the job pause that synthesize_split (and the worker)
+            # must trigger. Return at once so the caller raises
+            # TTSRateLimitError and the job pauses. Only timeout/network
+            # kinds keep the 5-attempt retry below.
+            LOGGER.warning(
+                "Edge TTS rate-limited for segment %s; not retrying",
+                idx,
+            )
+            break
         if last_error is not None and not last_error.retryable:
             # Permanent error (bad voice/text): fail fast after 1 attempt.
             LOGGER.warning(
@@ -231,7 +245,6 @@ async def _edge_attempts(
         retry_after = last_error.retry_after if last_error is not None else None
         await asyncio.sleep(_retry_delay(attempt, retry_after))
     return False, last_error
-
 
 async def _normalize_result(
     project_id: str,
@@ -406,7 +419,6 @@ def _fits_window(
         return False
     window = windows.get(segment["idx"], _slot_duration(segment))
     return float(duration) <= window * MAX_STRETCH
-
 
 async def run(project: dict, report: Reporter) -> dict[str, Any]:
     pid = project["id"]
@@ -727,7 +739,10 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
             "line is kept and time-compressed during export instead of being "
             "shortened or cut."
         )
-        clear_segment_flags(segment["id"])
+        # Clear ONLY the kind this branch owns (too_long) before re-adding
+        # it: the old clear_segment_flags() wiped every flag on the line,
+        # including tts_failed and translation flags from earlier stages.
+        clear_segment_flags_by_kind(segment["id"], {"too_long"})
         add_flag(segment["id"], pid, "too_long", reason)
         if segment.get("tts_status") == "ready":
             state["done"] += 1

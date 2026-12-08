@@ -11,6 +11,11 @@ _archive/
 data/
 *.log
 *.bak
+*.nllb-bak
+*.editor-bak
+*.floatfix-bak
+.hf-cache/
+files/
 .env
 .env.*
 !.env.example

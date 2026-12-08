@@ -24,7 +24,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 import config
@@ -32,6 +32,7 @@ import db
 import jobs
 from pipeline.base import exports_dir, preview_dir, project_dir, style_text
 from pipeline import diarize as diarize_pipeline
+from pipeline.copyright import assess_copyright_risk
 from pipeline.verify import (
     FOREIGN_SCRIPT_RE,
     TRANSLATION_FLAG_KINDS,
@@ -42,7 +43,10 @@ from pipeline.verify import (
     valid_khmer,
 )
 from providers import media, stt as stt_provider
+from providers import llm as llm_provider
+from providers import provider_registry
 from providers.llm_errors import LLMError
+from utils import job_logs
 from pipeline.demo_data import (
     LANGUAGES,
     PRESETS,
@@ -54,13 +58,14 @@ from pipeline.demo_data import (
 from pipeline.tts import (
     MAX_STRETCH,
     PRESET_PARAMS,
+    _safe_tts_error,
     _slot_duration,
     _voice_for_speaker,
     run as run_tts_stage,
     synthesize_one,
 )
 from providers import tts_edge
-from providers.tts_edge import TTSRateLimitError
+from providers.tts_edge import TTSRateLimitError, TTSError
 from providers import llm as llm_provider
 from utils.audio import make_demo_tone, write_srt, write_vtt
 from utils.estimate import estimate as build_estimate
@@ -105,6 +110,12 @@ async def _event_loop_monitor() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    # P9: migrate any stored legacy Gemini model on startup, before any
+    # job or test can read it (code defaults alone never fix SQLite).
+    try:
+        db.migrate_stored_models()
+    except Exception:
+        LOGGER.warning("Stored model migration failed at startup", exc_info=True)
     jobs.resume_interrupted()
     # Workspace deletion may touch many files or encounter locked files on Windows.
     # Keep startup's event loop responsive while doing this maintenance.
@@ -284,10 +295,22 @@ def _project_asset_file(project_id: str, relative_path: str) -> Path:
 @app.get("/media/{asset_path:path}")
 def serve_media(asset_path: str) -> FileResponse:
     candidate = resolve_media_file(asset_path)
-    try:
-        candidate.relative_to(config.temp_dir(db.get_settings()))
-    except ValueError:
-        return FileResponse(candidate)
+    # Serve files under the temp workspace (the normal case: project media
+    # lives under temp_dir/projects/<id>) or under the project's own
+    # storage root (projects created under a previous temp folder).
+    # Anything else is outside the project's media and is not served.
+    roots = [config.temp_dir(db.get_settings())]
+    parts = Path(asset_path.replace("\\", "/")).parts
+    if len(parts) >= 2:
+        project = db.get_project(parts[1])
+        if project and project.get("storage_root"):
+            roots.append(Path(str(project["storage_root"])).expanduser())
+    for root in roots:
+        try:
+            candidate.relative_to(root.resolve())
+            return FileResponse(candidate)
+        except ValueError:
+            continue
     raise HTTPException(status_code=404, detail="Media file not found")
 
 
@@ -363,15 +386,28 @@ def project_payload(project_id: str) -> dict[str, Any]:
         spk = dict(spk)
         spk["sample_url"] = media_url(spk.get("sample_path"))
         speakers.append(spk)
+    decorated = decorate_project(project)
+    # P5: counts are contractual ints on the project object. The row is
+    # authoritative when populated; fall back to the just-loaded segments
+    # / speakers so an old project never returns null or "—" after STT.
+    translated = sum(1 for s in segments if (s.get("text_km_draft") or "").strip())
+    decorated["sentence_count"] = int(decorated.get("sentence_count") or len(segments))
+    decorated["speaker_count"] = int(decorated.get("speaker_count") or len(speakers))
+    decorated["translated_count"] = int(decorated.get("translated_count") or translated)
+    decorated["total_sentences"] = int(decorated.get("total_sentences") or len(segments))
     return {
-        "project": decorate_project(project),
+        "project": decorated,
         "segments": segments,
         "speakers": speakers,
         "glossary": db.get_glossary(project_id),
         "segment_count": len(segments),
         "flags": db.get_flags(project_id),
         "chunks": db.get_chunks(project_id),
-        "job_state": db.get_job_state(project_id),
+        # P6: the full contract job_state (stages[], error_code, realtime
+        # factor, eta, device...). Raw db.get_job_state() is a subset of
+        # this and is kept inside build_job_state's inputs, not replaced
+        # by a second field, so the frontend reads one object.
+        "job_state": jobs.build_job_state(project_id),
     }
 
 
@@ -434,12 +470,11 @@ def _decorate(check: dict[str, Any], fix_km: str, fix_cmd: str) -> dict[str, Any
     return {**check, "fix_km": fix_km, "fix_cmd": fix_cmd}
 
 
-async def _health_data(
-    storage_root: Path | None = None,
-    *,
-    needed_bytes: int | None = None,
+def _local_health_probes(
+    disk_path: Path,
+    needed_bytes: int | None,
 ) -> dict[str, Any]:
-    settings = db.get_settings()
+    """Run synchronous binary, library, GPU, and disk checks off the event loop."""
     ff = media.ffmpeg_ok()
     if ff.get("ok") and ff.get("path"):
         try:
@@ -460,8 +495,8 @@ async def _health_data(
     stt = stt_provider.import_status()
     stt_cuda = stt_provider.cuda_runtime_status()
     diarization_ready = diarize_pipeline.available()
-    llm = await _llm_check(settings)
-    disk_path = storage_root or config.temp_dir(settings)
+    edge_tts_ready = tts_edge.available()
+    hw = hardware()
     disk_ok = needed_bytes is None
     disk_free_bytes = 0
     try:
@@ -471,6 +506,43 @@ async def _health_data(
         disk_ok = needed_bytes is None or disk.free >= needed_bytes
     except OSError:
         disk_gb = 0.0
+    return {
+        "ff": ff,
+        "fp": fp,
+        "yt": yt,
+        "stt": stt,
+        "stt_cuda": stt_cuda,
+        "diarization_ready": diarization_ready,
+        "edge_tts_ready": edge_tts_ready,
+        "hw": hw,
+        "disk_ok": disk_ok,
+        "disk_free_bytes": disk_free_bytes,
+        "disk_gb": disk_gb,
+    }
+
+
+async def _health_data(
+    storage_root: Path | None = None,
+    *,
+    needed_bytes: int | None = None,
+) -> dict[str, Any]:
+    settings = db.get_settings()
+    disk_path = storage_root or config.temp_dir(settings)
+    probes, llm = await asyncio.gather(
+        asyncio.to_thread(_local_health_probes, disk_path, needed_bytes),
+        _llm_check(settings),
+    )
+    ff = probes["ff"]
+    fp = probes["fp"]
+    yt = probes["yt"]
+    stt = probes["stt"]
+    stt_cuda = probes["stt_cuda"]
+    diarization_ready = probes["diarization_ready"]
+    edge_tts_ready = probes["edge_tts_ready"]
+    hw = probes["hw"]
+    disk_ok = probes["disk_ok"]
+    disk_free_bytes = probes["disk_free_bytes"]
+    disk_gb = probes["disk_gb"]
     checks = {
         "ffmpeg": _decorate(
             ff,
@@ -534,7 +606,7 @@ async def _health_data(
             "បើក Settings → AI provider",
         ),
         "edge_tts": _decorate(
-            {"ok": tts_edge.available()},
+            {"ok": edge_tts_ready},
             "ត្រូវការ edge-tts សម្រាប់សំឡេងខ្មែរ។",
             "pip install -U edge-tts",
         ),
@@ -588,7 +660,7 @@ async def _health_data(
         "ffprobe": bool(fp.get("ok")),
         "ytdlp": bool(yt.get("ok")),
         "faster_whisper": bool(stt.get("ok")),
-        "edge_tts": tts_edge.available(),
+        "edge_tts": edge_tts_ready,
         "llm_provider": settings.get("llm_provider"),
         "llm_live": bool(llm.get("live")),
         "tts_provider": settings.get("tts_provider"),
@@ -598,7 +670,7 @@ async def _health_data(
         "temp_dir": str(disk_path),
         "temp_free_bytes": disk_free_bytes,
         "temp_needed_bytes": needed_bytes,
-        "hardware": hardware(),
+        "hardware": hw,
     }
 
 
@@ -798,7 +870,7 @@ def cleanup_now() -> dict[str, Any]:
             cleaned += 1
         except OSError as exc:
             LOGGER.exception("Unable to clean workspace for %s", project["id"])
-            raise HTTPException(status_code=500, detail=f"Unable to clean temporary files: {exc}") from exc
+            raise HTTPException(status_code=500, detail="មិនអាចសម្អាតឯកសារបណ្ដោះអាសន្នបានទេ។ សូមពិនិត្យ log ក្នុង backend terminal។") from exc
     root = ensure_writable_directory(config.temp_dir(settings)) / "projects"
     if root.exists():
         for folder in root.iterdir():
@@ -810,7 +882,7 @@ def cleanup_now() -> dict[str, Any]:
                 cleaned += 1
             except OSError as exc:
                 LOGGER.exception("Unable to clean orphan workspace %s", folder)
-                raise HTTPException(status_code=500, detail=f"Unable to clean temporary files: {exc}") from exc
+                raise HTTPException(status_code=500, detail="មិនអាចសម្អាតឯកសារបណ្ដោះអាសន្នបានទេ។ សូមពិនិត្យ log ក្នុង backend terminal។") from exc
     return {"ok": True, "cleaned": cleaned, "bytes_removed": bytes_removed, "skipped_running": skipped_running}
 
 
@@ -827,7 +899,7 @@ def cleanup_one_project(project_id: str) -> dict[str, Any]:
         removed = cleanup_project_workspace(project)
     except OSError as exc:
         LOGGER.exception("Unable to clean workspace for %s", project_id)
-        raise HTTPException(status_code=500, detail=f"Unable to clean temporary files: {exc}") from exc
+        raise HTTPException(status_code=500, detail="មិនអាចសម្អាតឯកសារបណ្ដោះអាសន្នបានទេ។ សូមពិនិត្យ log ក្នុង backend terminal។") from exc
     return {"ok": True, "bytes_removed": removed, "text_preserved": True}
 
 
@@ -1127,13 +1199,45 @@ async def resume_project(project_id: str) -> dict[str, Any]:
     if not project:
         raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
     if jobs.is_running(project_id):
-        return {"ok": False, "status": "already-running"}
+        return {"ok": False, "status": "already-running", **jobs.resume_info(project_id)}
     cooldown = jobs.cooldown_remaining(project_id)
     if cooldown:
         raise HTTPException(status_code=429, detail=f"AI provider cooldown active; retry in {cooldown} seconds.")
     await _project_start_health(project)
+    # P2: describe what the resume will skip BEFORE starting, so the
+    # response itself proves finished stages/batches are not repeated.
+    info = jobs.resume_info(project_id)
     started = jobs.start(project_id, resume=True)
-    return {"ok": started, "status": "queued" if started else "already-running"}
+    return {"ok": started, "status": "queued" if started else "already-running", **info}
+
+
+@app.post("/api/projects/{project_id}/retry-stage")
+async def retry_stage_project(project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    """Retry ONE failed stage only (P10). Other done stages are untouched."""
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    stage = str((body or {}).get("stage") or "").strip()
+    if stage not in jobs.STAGE_KEYS:
+        raise HTTPException(status_code=400, detail="Invalid pipeline stage")
+    if jobs.is_running(project_id):
+        return {"ok": False, "stage": stage, "status": "already-running"}
+    cooldown = jobs.cooldown_remaining(project_id)
+    if cooldown:
+        raise HTTPException(status_code=429, detail=f"AI provider cooldown active; retry in {cooldown} seconds.")
+    started = jobs.retry_stage(project_id, stage)
+    return {"ok": started, "stage": stage}
+
+
+@app.get("/api/projects/{project_id}/logs")
+def project_logs(project_id: str) -> PlainTextResponse:
+    """Download the structured per-job log as plain text (P10)."""
+    if not db.get_project(project_id):
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    return PlainTextResponse(
+        job_logs.read_text(project_id),
+        headers={"Content-Disposition": f'attachment; filename="{project_id}.log"'},
+    )
 
 
 @app.post("/api/projects/{project_id}/continue")
@@ -1313,7 +1417,7 @@ async def project_events(project_id: str, request: Request) -> StreamingResponse
                 "stage_states": project["stage_states"],
                 "error": project.get("error"),
                 "duration": project.get("duration"),
-                "job_state": db.get_job_state(project_id),
+                "job_state": jobs.build_job_state(project_id),
                 "chunks_done": sum(1 for c in chunks if c.get("stt_status") == "done"),
                 "chunks_total": len(chunks),
                 "coverage": project.get("coverage") or 0,
@@ -1469,14 +1573,23 @@ async def refine_segment(segment_id: int, body: RefineBody) -> dict[str, Any]:
     context_after = [
         s for s in all_segments[position + 1 :] if not s.get("non_dialogue")
     ][:2]
-    refined = await refine_one(
-        segment,
-        body.mode,
-        settings,
-        context_before,
-        context_after,
-        body.issue_note,
-    )
+    try:
+        refined = await refine_one(
+            segment,
+            body.mode,
+            settings,
+            context_before,
+            context_after,
+            body.issue_note,
+        )
+    except LLMError as exc:
+        # The AI provider failed: answer with a Khmer message instead of
+        # a bare 500. The raw provider error stays in the server log only.
+        LOGGER.exception("Refine failed for segment %s", segment_id)
+        raise HTTPException(
+            status_code=502,
+            detail="AI កែលម្អប្រយោគបរាជ័យ។ សូមពិនិត្យការភ្ជាប់ AI ក្នុង Settings រួចព្យាយាមម្ដងទៀត។",
+        ) from exc
     fields = {"text_km_final": refined, "refined": 1}
     changed = refined != (segment.get("text_km_final") or "")
     if changed:
@@ -1497,18 +1610,29 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
     settings = db.get_settings()
     updated = []
+    failed = 0
+    llm_error: str | None = None
     changed_any = False
     segments = [s for s in db.get_segments(project_id) if not s.get("non_dialogue")]
     for position, segment in enumerate(segments):
         if segment.get("locked"):
             continue
-        refined = await refine_one(
-            segment,
-            body.mode,
-            settings,
-            segments[max(0, position - 2) : position],
-            segments[position + 1 : position + 3],
-        )
+        try:
+            refined = await refine_one(
+                segment,
+                body.mode,
+                settings,
+                segments[max(0, position - 2) : position],
+                segments[position + 1 : position + 3],
+            )
+        except LLMError as exc:
+            # The AI provider failed: stop instead of hammering it once per
+            # remaining line, and report how many lines already succeeded.
+            LOGGER.exception("Refine failed for segment %s in project %s", segment["id"], project_id)
+            failed += 1
+            if llm_error is None:
+                llm_error = "AI កែលម្អប្រយោគបរាជ័យ។ សូមពិនិត្យការភ្ជាប់ AI ក្នុង Settings រួចព្យាយាមម្ដងទៀត។"
+            break
         fields = {"text_km_final": refined, "refined": 1}
         changed = refined != (segment.get("text_km_final") or "")
         if changed:
@@ -1523,8 +1647,11 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
     if changed_any:
         db.update_project(project_id, status="ready", export_path=None)
     return {
-        "ok": True,
+        "ok": bool(not failed or updated),
         "updated": len(updated),
+        "succeeded": len(updated),
+        "failed": failed,
+        "error": llm_error,
         "segments": [decorate_segment(s) for s in db.get_segments(project_id)],
     }
 
@@ -1533,6 +1660,8 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
 def project_coverage(project_id: str) -> dict[str, Any]:
     if not db.get_project(project_id):
         raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    settings = db.get_settings()
+    require_coverage = settings.get("require_coverage", True)
     try:
         segments = db.get_segments(project_id)
         refresh_basic_flags(project_id, segments)
@@ -1553,7 +1682,29 @@ def project_coverage(project_id: str) -> dict[str, Any]:
         "total": len(spoken),
         "flags": flags,
         "translation_issues": translation_issues,
-        "blocking": bool(missing or translation_issues),
+        "blocking": bool(require_coverage and (missing or translation_issues)),
+    }
+
+
+@app.get("/api/projects/{project_id}/copyright-check")
+def project_copyright_check(project_id: str) -> dict[str, Any]:
+    """Phase 1 — Copyright Risk Check (read-only).
+
+    Deterministic local assessment only: no network, no AI, no project
+    data is changed. The assessment can never guarantee no strike —
+    dubbing does not remove the original owner's copyright.
+    """
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    assessment = assess_copyright_risk(project)
+    return {
+        **assessment,
+        "project_id": project_id,
+        "title": project.get("title"),
+        "source_type": project.get("source_type"),
+        "duration": project.get("duration"),
+        "rights_confirmed": bool(project.get("rights_confirmed")),
     }
 
 
@@ -1656,7 +1807,13 @@ async def verify_project(project_id: str) -> dict[str, Any]:
         # loop (that runs inside the pipeline's verify stage).
         await verify_stage.run(project, _noop, auto_repair=False)
     except Exception as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        # Never surface the raw error text: log it server-side and answer
+        # with a short Khmer message.
+        LOGGER.exception("Verify failed for project %s", project_id)
+        raise HTTPException(
+            status_code=409,
+            detail="មិនអាចផ្ទៀងផ្ទាត់គម្រោងបានទេ។ សូមព្យាយាមម្ដងទៀត។",
+        ) from exc
     segments = db.get_segments(project_id)
     return {
         "ok": True,
@@ -1691,8 +1848,19 @@ async def segment_tts(segment_id: int, body: TTSBody | None = None) -> dict[str,
         path, duration = await synthesize_one(
             segment["project_id"], segment, voice, preset, settings
         )
+    except TTSError as exc:
+        # The raw error may contain a websocket URL with ephemeral tokens,
+        # so never surface it: map it through the same safe Khmer mapping
+        # the TTS stage uses.
+        LOGGER.exception("Segment TTS failed for segment %s", segment_id)
+        safe = _safe_tts_error(exc)
+        raise HTTPException(status_code=502, detail=str(safe)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        LOGGER.exception("Segment TTS failed for segment %s", segment_id)
+        raise HTTPException(
+            status_code=502,
+            detail="ការបង្កើតសំឡេងបរាជ័យ។ សូមពិនិត្យអ៊ីនធឺណិត និង Edge TTS រួចព្យាយាមម្ដងទៀត។",
+        ) from exc
     if not path:
         raise HTTPException(status_code=502, detail="មិនអាចបង្កើតសំឡេងបានទេ")
     db.update_segment(
@@ -1784,7 +1952,7 @@ async def preview_speaker(speaker_id: str, body: SpeakerBody | None = None) -> d
     path = out_dir / f"preview_{voice}_{preset}.mp3"
     if tts_edge.available():
         ok = await tts_edge.synthesize(
-            PREVIEW_TEXT, voice, path, rate=params["rate"], pitch=params["pitch"], timeout=18
+            PREVIEW_TEXT, voice, path, rate=params["rate"], pitch=params["pitch"], timeout=config.TTS_EDGE_CALL_TIMEOUT_SECONDS
         )
         if ok:
             provider = "edge"
@@ -2439,8 +2607,8 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
         raise HTTPException(
             status_code=409,
             detail=(
-                "Dialogue separation is not ready. Run the Separate audio stage "
-                "before exporting; original speech will not be mixed into Khmer audio."
+                "ការបំបែកសំឡេងសន្ទនាមិនទាន់រួចរាល់។ សូមដំណើរការជំហានបំបែកសំឡេងមុនពេលនាំចេញ; "
+                "សំឡេងដើមនឹងមិនត្រូវបានលាយជាមួយសំឡេងខ្មែរទេ។"
             ),
         )
     has_background = has_source_audio and background.is_file()
@@ -2456,7 +2624,7 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
     ):
         raise HTTPException(
             status_code=409,
-            detail="The separated background audio is invalid or does not match the video duration.",
+            detail="សំឡេងផ្ទៃខាងក្រោយដែលបានបំបែកមិនត្រឹមត្រូវ ឬមិនត្រូវនឹងរយៈពេលវីដេអូទេ។",
         )
     duration = source_duration or background_duration or max(
         (
@@ -2715,7 +2883,10 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
         ) from exc
     except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
         LOGGER.exception("MP4 render failed for project %s: %s", project["id"], exc)
-        raise
+        raise HTTPException(
+            status_code=502,
+            detail="FFmpeg នាំចេញវីដេអូមិនបានសម្រេច។ សូមមើល log ក្នុង backend terminal រួចព្យាយាមម្ដងទៀត។",
+        ) from exc
     finally:
         if temporary_output and temporary_output.exists():
             temporary_output.unlink()
@@ -2903,6 +3074,20 @@ async def _autofix_missing_audio(
     missing = _missing_audio_segments(project_id, segments)
     if not missing:
         return {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": None}
+    cooldown = jobs.cooldown_remaining(project_id)
+    if cooldown:
+        # A provider quota cooldown is active: do not burn a TTS attempt
+        # that is guaranteed to be refused — tell the user to wait instead.
+        return {
+            "attempted": False,
+            "missing_before": len(missing),
+            "generated": 0,
+            "still_missing": len(missing),
+            "error": (
+                "ប្រព័ន្ធកំពុងសម្រាកក្រោយដល់កំណត់ quota។ សូមរង់ចាំប្រហែល "
+                f"{cooldown} វិនាទី រួចចុចនាំចេញម្ដងទៀត។"
+            ),
+        }
     if jobs.is_running(project_id):
         return {
             "attempted": False,
@@ -3014,6 +3199,120 @@ def _remaining_flags_note(
     )
 
 
+def _flagged_snapshot(project_id: str) -> dict[int, dict[str, Any]]:
+    """Text + translation-flag kinds of every currently flagged segment.
+
+    Snapshot of what the AI repair last saw, so a second export attempt
+    can tell whether any flagged line changed since then — a re-run is
+    only useful for changed lines.
+    """
+    segments = {seg["id"]: seg for seg in db.get_segments(project_id)}
+    snapshot: dict[int, dict[str, Any]] = {}
+    for flag in db.get_flags(project_id):
+        try:
+            seg_id = int(flag.get("segment_id"))
+        except (TypeError, ValueError):
+            continue
+        kind = str(flag.get("kind") or "")
+        if kind not in TRANSLATION_FLAG_KINDS or seg_id not in segments:
+            continue
+        entry = snapshot.setdefault(
+            seg_id,
+            {"text": segments[seg_id].get("text_km_final") or "", "flags": set()},
+        )
+        entry["flags"].add(kind)
+    return {
+        seg_id: {"text": entry["text"], "flags": sorted(entry["flags"])}
+        for seg_id, entry in snapshot.items()
+    }
+
+
+def _repair_targets_changed(project_id: str, report: dict[str, Any]) -> bool:
+    """True when a flagged line's text or flags differ from the last repair run.
+
+    Without a snapshot there is no baseline to compare against, so report
+    no change (do not re-run the same review blindly).
+    """
+    snapshot = report.get("repair_snapshot")
+    if not isinstance(snapshot, dict):
+        return False
+    return _flagged_snapshot(project_id) != snapshot
+
+
+def _audio_failure_is_rate_limited(report: dict[str, Any]) -> bool:
+    """True when the last auto-fix TTS pass failed on quota/rate limiting.
+
+    A second TTS pass cannot help then — it would only burn quota — so the
+    export must stop and tell the user to wait instead of retrying.
+    """
+    audio = report.get("audio") or {}
+    failures = audio.get("failures") or {}
+    if "rate_limited" in failures:
+        return True
+    error = str(audio.get("error") or "").lower()
+    return "quota" in error or "rate limit" in error
+
+
+def _run_autofix_repair(
+    project_id: str, on_phase: Any, report: dict[str, Any], segments: list[dict]
+) -> None:
+    """Run the AI translation repair once and record the outcome in the report.
+
+    Shared by the first export attempt and a second attempt whose flagged
+    lines changed since the first run. The flagged-line snapshot is
+    refreshed afterwards so the next attempt can tell whether anything
+    changed again.
+    """
+    on_phase("AI កំពុងពិនិត្យ និងកែប្រយោគដែលមានបញ្ហា…")
+    report["repair_attempted"] = True
+    try:
+        result = asyncio.run(
+            _repair_flagged_segments(project_id, start_reprocess=False)
+        )
+        report["repair"] = result
+        if result.get("reviewed"):
+            _note(report, "fixed", f"AI បានពិនិត្យ {result['reviewed']} ប្រយោគ")
+        if result.get("changed"):
+            _note(report, "fixed", f"AI បានកែ {result['changed']} ប្រយោគ")
+        if result.get("remaining"):
+            _note(
+                report,
+                "still_missing",
+                _remaining_flags_note(
+                    project_id, segments, int(result["remaining"])
+                ),
+            )
+    except HTTPException as exc:
+        _note(report, "still_missing", str(exc.detail))
+    except Exception:
+        LOGGER.exception("Auto-fix AI repair failed for project %s", project_id)
+        _note(report, "still_missing", "AI ជួសជុលបរាជ័យ — សូមចុច AI ពិនិត្យ និងកែបញ្ហា")
+    report["repair_snapshot"] = _flagged_snapshot(project_id)
+
+
+def _run_autofix_audio_pass(
+    project_id: str, on_phase: Any, report: dict[str, Any]
+) -> None:
+    """One TTS pass for segments still missing audio; records the result in the report."""
+    on_phase("AI កំពុងពិនិត្យសំឡេងខ្មែរ…")
+    try:
+        audio = asyncio.run(_autofix_missing_audio(project_id, on_phase))
+    except Exception:
+        LOGGER.exception("Auto-fix voice check failed for project %s", project_id)
+        audio = {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": "ពិនិត្យសំឡេងបរាជ័យ។ សូមពិនិត្យ log ក្នុង backend terminal។"}
+    report["audio"] = audio
+    if audio.get("missing_before"):
+        _note(report, "problems", f"ខ្វះសំឡេងខ្មែរ {audio['missing_before']} ប្រយោគ")
+        if audio.get("generated"):
+            _note(report, "fixed", f"បានបង្កើតសំឡេងខ្មែរ {audio['generated']} ប្រយោគ")
+        if audio.get("still_missing"):
+            report["audio_failed"] = True
+            _note(report, "still_missing", f"នៅសល់ {audio['still_missing']} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
+        if audio.get("error"):
+            report["audio_failed"] = True
+            _note(report, "still_missing", audio["error"])
+
+
 def _autofix_before_export(
     project_id: str, on_phase: Any, report: dict[str, Any]
 ) -> None:
@@ -3053,64 +3352,37 @@ def _autofix_before_export(
     if issues:
         _note(report, "problems", f"ប្រយោគមានសញ្ញាបញ្ហាបកប្រែ {issues} ប្រយោគ")
         if report.get("repair_attempted"):
-            # Re-running the same review cannot fix lines the AI already
+            if _repair_targets_changed(project_id, report):
+                # A flagged line's text or flags changed since attempt 1
+                # (e.g. the export gate re-flagged a repaired line), so a
+                # fresh review may fix something new.
+                _run_autofix_repair(project_id, on_phase, report, segments)
+            # Else: re-running the same review cannot fix lines the AI already
             # left for manual review; the first attempt already reported them.
-            pass
         elif jobs.is_running(project_id):
             _note(report, "still_missing", "គម្រោងកំពុងដំណើរការ — មិនអាចជួសជុលដោយ AI បានទេ។ សូមរង់ចាំឱ្យចប់សិន។")
         elif not llm_provider.is_live(db.get_settings()):
             _note(report, "still_missing", "មិនមាន AI provider — សូមភ្ជាប់ API key ក្នុង Settings រួចចុចនាំចេញម្ដងទៀត។")
         else:
-            on_phase("AI កំពុងពិនិត្យ និងកែប្រយោគដែលមានបញ្ហា…")
-            report["repair_attempted"] = True
-            try:
-                result = asyncio.run(
-                    _repair_flagged_segments(project_id, start_reprocess=False)
-                )
-                report["repair"] = result
-                if result.get("reviewed"):
-                    _note(report, "fixed", f"AI បានពិនិត្យ {result['reviewed']} ប្រយោគ")
-                if result.get("changed"):
-                    _note(report, "fixed", f"AI បានកែ {result['changed']} ប្រយោគ")
-                if result.get("remaining"):
-                    _note(
-                        report,
-                        "still_missing",
-                        _remaining_flags_note(
-                            project_id, segments, int(result["remaining"])
-                        ),
-                    )
-            except HTTPException as exc:
-                _note(report, "still_missing", str(exc.detail))
-            except Exception:
-                LOGGER.exception("Auto-fix AI repair failed for project %s", project_id)
-                _note(report, "still_missing", "AI ជួសជុលបរាជ័យ — សូមចុច AI ពិនិត្យ និងកែបញ្ហា")
+            _run_autofix_repair(project_id, on_phase, report, segments)
 
     # 3. Missing Khmer voice audio — after repair, which may clear clips.
     if report.get("audio_failed"):
-        # A previous attempt already tried (and failed) to generate the
-        # voice; do not burn the quota again — just re-count what is missing.
-        still = _missing_audio_segments(project_id, db.get_segments(project_id))
-        if still:
-            _note(report, "still_missing", f"នៅសល់ {len(still)} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
+        if report.get("audio_retry_done") or _audio_failure_is_rate_limited(report):
+            # Already retried once, or the failure was quota/rate limiting:
+            # another TTS pass would burn quota for nothing — just re-count.
+            still = _missing_audio_segments(project_id, db.get_segments(project_id))
+            if still:
+                _note(report, "still_missing", f"នៅសល់ {len(still)} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
+        else:
+            # Bounded second TTS pass: the first attempt failed for a
+            # retryable reason, so try once more for the segments that are
+            # still missing audio (the marker is cleared for this pass only).
+            report["audio_failed"] = False
+            report["audio_retry_done"] = True
+            _run_autofix_audio_pass(project_id, on_phase, report)
     else:
-        on_phase("AI កំពុងពិនិត្យសំឡេងខ្មែរ…")
-        try:
-            audio = asyncio.run(_autofix_missing_audio(project_id, on_phase))
-        except Exception:
-            LOGGER.exception("Auto-fix voice check failed for project %s", project_id)
-            audio = {"attempted": False, "missing_before": 0, "generated": 0, "still_missing": 0, "error": "ពិនិត្យសំឡេងបរាជ័យ។ សូមពិនិត្យ log ក្នុង backend terminal។"}
-        report["audio"] = audio
-        if audio.get("missing_before"):
-            _note(report, "problems", f"ខ្វះសំឡេងខ្មែរ {audio['missing_before']} ប្រយោគ")
-            if audio.get("generated"):
-                _note(report, "fixed", f"បានបង្កើតសំឡេងខ្មែរ {audio['generated']} ប្រយោគ")
-            if audio.get("still_missing"):
-                report["audio_failed"] = True
-                _note(report, "still_missing", f"នៅសល់ {audio['still_missing']} ប្រយោគខ្វះសំឡេង — សូមចុច Resume នៅទំព័រ Processing")
-            if audio.get("error"):
-                report["audio_failed"] = True
-                _note(report, "still_missing", audio["error"])
+        _run_autofix_audio_pass(project_id, on_phase, report)
 
     # 4. Missing Khmer text — never invent a translation; report only.
     spoken = [seg for seg in db.get_segments(project_id) if not seg.get("non_dialogue")]
@@ -3123,7 +3395,7 @@ def _autofix_before_export(
 
 
 def _export_failure_is_fixable(
-    exc: HTTPException, report: dict[str, Any] | None = None
+    exc: HTTPException, report: dict[str, Any] | None = None, project_id: str | None = None
 ) -> bool:
     """True when an export failure is one auto-fix can still address.
 
@@ -3131,9 +3403,10 @@ def _export_failure_is_fixable(
     fixable; FFmpeg/render failures, validation errors and missing projects
     are not — retrying those would only fail the same way. A failure is
     also NOT fixable when the matching fix already ran in this export and
-    failed: the second attempt would repeat the same fix and fail the
-    same way, so the export must stop and tell the user what is still
-    needed instead of looping.
+    nothing new can be tried: a second TTS pass already ran (or the
+    failure was quota/rate limiting), or no flagged line changed since
+    the last AI repair. In that case the export stops and tells the user
+    what is still needed instead of burning a full render attempt.
     """
     if exc.status_code != 409:
         return False
@@ -3142,10 +3415,12 @@ def _export_failure_is_fixable(
         if (
             ("សញ្ញាបញ្ហាបកប្រែ" in detail or "coverage" in detail)
             and report.get("repair_attempted")
+            and (project_id is None or not _repair_targets_changed(project_id, report))
         ):
             return False
         if "ខ្វះសំឡេង" in detail and report.get("audio_failed"):
-            return False
+            if report.get("audio_retry_done") or _audio_failure_is_rate_limited(report):
+                return False
     return any(
         marker in detail
         for marker in ("ខ្វះសំឡេង", "coverage", "សញ្ញាបញ្ហាបកប្រែ", "ពេលវេលា", "ខ្វះ/មាន script")
@@ -3187,7 +3462,7 @@ def _export_with_autofix(
                 "Export attempt %d/%d failed for project %s: %s",
                 attempt, max_attempts, project_id, exc.detail,
             )
-            if attempt < max_attempts and _export_failure_is_fixable(exc, report):
+            if attempt < max_attempts and _export_failure_is_fixable(exc, report, project_id):
                 on_phase("AI កំពុងជួសជុល…")
                 continue
             return None, report, exc
@@ -3198,7 +3473,7 @@ def _export_with_autofix(
             )
             status, message = _export_error_message(exc)
             last_error = HTTPException(status_code=status, detail=message)
-            if attempt < max_attempts and status == 409:
+            if attempt < max_attempts and status == 409 and _export_failure_is_fixable(last_error, report, project_id):
                 on_phase("AI កំពុងជួសជុល…")
                 continue
             return None, report, last_error
@@ -3342,6 +3617,8 @@ def get_export_job(project_id: str, job_id: str) -> dict[str, Any]:
 
 
 def _export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
+    settings = db.get_settings()
+    require = settings.get("require_coverage", True)
     if body.format not in {"mp4", "bundle"}:
         raise HTTPException(status_code=422, detail="Unsupported export format.")
     if body.frame_ratio not in {"source", "16:9", "9:16", "1:1", "4:5"}:
@@ -3408,13 +3685,13 @@ def _export_project(project_id: str, body: ExportBody) -> dict[str, Any]:
     missing = sum(1 for seg in spoken if not valid_khmer(seg.get("text_km_final")))
     translation_issues = translation_issue_count(db.get_flags(project_id), spoken)
     export_warning = None
-    if missing or coverage < 1.0 or translation_issues:
+    if require and (missing or coverage < 1.0 or translation_issues):
         export_warning = (
             f"Exported with override: {missing} segment(s) missing/invalid Khmer, "
             f"{translation_issues} flagged translation issue(s), "
             f"coverage {coverage*100:.1f}%."
         )
-    if (missing or coverage < 1.0 or translation_issues) and not body.override_coverage:
+    if require and (missing or coverage < 1.0 or translation_issues) and not body.override_coverage:
         raise HTTPException(
             status_code=409,
             detail=(
@@ -3653,6 +3930,7 @@ class SettingsBody(BaseModel):
     llm_provider: str | None = None
     llm_model: str | None = None
     gemini_api_key: str | None = None
+    gemini_quota_project: str | None = None
     claude_api_key: str | None = None
     ollama_url: str | None = None
     tts_provider: str | None = None
@@ -3671,15 +3949,196 @@ class SettingsBody(BaseModel):
     delete_after_download: bool | None = None
     retention_hours: int | None = None
     max_source_mb: int | None = None
+    # P9: per-provider settings (keys server-side only, never echoed).
+    provider_order: list[str] | None = None
+    groq_api_key: str | None = None
+    openrouter_api_key: str | None = None
+    claude_model: str | None = None
+    ollama_model: str | None = None
+    nllb_model: str | None = None
+    groq_model: str | None = None
+    openrouter_model: str | None = None
+    # P7: performance settings.
+    chunk_seconds: int | None = None
+    chunk_overlap: float | None = None
+    fast_draft: bool | None = None
+    light_separation: bool | None = None
+    llm_batch_size: int | None = None
+
+
+class ProviderSettingsBody(BaseModel):
+    order: list[str] | None = None
+    provider_order: list[str] | None = None
+    providers: dict[str, Any] | None = None
+    gemini_api_key: str | None = None
+    claude_api_key: str | None = None
+    groq_api_key: str | None = None
+    openrouter_api_key: str | None = None
+    gemini_model: str | None = None
+    llm_model: str | None = None
+    claude_model: str | None = None
+    ollama_model: str | None = None
+    nllb_model: str | None = None
+    groq_model: str | None = None
+    openrouter_model: str | None = None
+    ollama_url: str | None = None
+
+
+class ProviderTestBody(BaseModel):
+    provider: str
 
 
 def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Never echo raw API keys; only a boolean that one is stored."""
     out = dict(settings)
-    for key in ("gemini_api_key", "claude_api_key"):
+    for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key"):
         out[f"{key}_set"] = bool(out.get(key))
+        out[f"{key}_hint"] = db.mask_key_hint(str(out.get(key) or ""))
         out[key] = ""
     return out
+
+
+@app.get("/api/settings/providers")
+def get_provider_settings() -> dict[str, Any]:
+    """Per-provider settings (P9). Keys are never returned — only
+    ``key_set`` and a masked ``key_hint`` (last 4 chars)."""
+    db.migrate_stored_models()
+    return db.get_provider_settings()
+
+
+@app.post("/api/settings/providers")
+def save_provider_settings(body: ProviderSettingsBody) -> dict[str, Any]:
+    """Save provider order + keys + models (P9).
+
+    An empty key field means "keep the stored key" — the frontend sends
+    the key only when the user actually typed a new one. A stored legacy
+    Gemini model is migrated on save.
+    """
+    data = body.model_dump()
+    updates: dict[str, Any] = {}
+    order = data.get("order") or data.get("provider_order")
+    if order:
+        clean = [str(p).lower() for p in order if str(p).lower() in provider_registry.KNOWN_PROVIDERS]
+        if clean:
+            updates["provider_order"] = clean
+    for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key"):
+        value = data.get(key)
+        if value is not None and str(value).strip():
+            updates[key] = str(value).strip()
+    if data.get("gemini_model"):
+        updates["llm_model"] = data["gemini_model"]
+    if data.get("llm_model"):
+        updates["llm_model"] = data["llm_model"]
+    for key in ("claude_model", "ollama_model", "nllb_model", "groq_model", "openrouter_model", "ollama_url"):
+        if data.get(key):
+            updates[key] = data[key]
+    if isinstance(data.get("providers"), dict):
+        for name, cfg in data["providers"].items():
+            if not isinstance(cfg, dict) or name not in provider_registry.KNOWN_PROVIDERS:
+                continue
+            if cfg.get("api_key"):
+                updates[f"{name}_api_key"] = str(cfg["api_key"]).strip()
+            if cfg.get("model"):
+                updates["llm_model" if name == "gemini" else f"{name}_model"] = cfg["model"]
+    if not updates:
+        return {**db.get_provider_settings(), "ok": True}
+    old_settings = db.get_settings()
+    db.save_settings(updates)
+    cleared = 0
+    key_changed = any(
+        key in updates and old_settings.get(key) != updates[key]
+        for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key")
+    )
+    if key_changed:
+        # Clear both persisted timers and the dispatcher's process-local
+        # cooldown so a replacement key can be tried immediately.
+        changed_providers = [
+            key.removesuffix("_api_key")
+            for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key")
+            if key in updates and old_settings.get(key) != updates[key]
+        ]
+        provider_registry.clear_cooldowns(changed_providers)
+        cleared = db.clear_rate_limit_cooldowns()
+    # save_settings() migrates legacy models; re-read fresh so the reply
+    # shows the migrated model, not the stale stored one.
+    return {**db.get_provider_settings(), "ok": True, "cooldowns_cleared": cleared}
+
+
+def _resume_rate_limited_projects(provider: str) -> list[str]:
+    """Resume only jobs paused by a provider that has just tested successfully."""
+    provider_registry.clear_cooldowns([provider])
+    resumed: list[str] = []
+    for project in db.list_projects(limit=10000):
+        project_id = str(project.get("id") or "")
+        if not project_id or jobs.is_running(project_id):
+            continue
+        state = db.get_job_state(project_id) or {}
+        if (
+            state.get("status") != "paused"
+            or str(state.get("provider") or "").lower() != provider
+            or str(state.get("error_code") or "").upper() not in {"RATE_LIMITED", "QUOTA_EXHAUSTED"}
+        ):
+            continue
+        # A successful live test proves the provider is available now; drop
+        # its old persisted timer before resuming the preserved pipeline.
+        db.set_job_state(project_id, retry_at=None, cooldown_seconds=0)
+        if jobs.start(project_id, resume=True):
+            resumed.append(project_id)
+    return resumed
+
+
+@app.post("/api/settings/providers/test")
+async def test_provider_settings(body: ProviderTestBody) -> dict[str, Any]:
+    """Test ONE provider with the JUST-SAVED key and model (P9).
+
+    This is the fix for "key changed but still not connected": the test
+    re-reads settings from SQLite (never a cached copy), migrates a
+    stored legacy model first, and calls that exact provider+model.
+    Returns {ok, status, error_code, message_km, model_used, latency_ms}.
+    """
+    provider = (body.provider or "").strip().lower()
+    if provider not in provider_registry.KNOWN_PROVIDERS:
+        raise HTTPException(status_code=400, detail="provider មិនស្គាល់")
+    # Fresh read + migrate: never test a stale cached key/model.
+    db.migrate_stored_models()
+    settings = db.get_settings()
+    model = provider_registry.model_for(provider, settings)
+    test_settings = dict(settings)
+    test_settings["llm_provider"] = provider
+    started = time.perf_counter()
+    try:
+        result = await llm_provider.test_connection(test_settings)
+    except Exception as exc:  # pragma: no cover - defensive
+        result = {
+            "ok": False,
+            "provider": provider,
+            "model": model,
+            "latency_ms": int((time.perf_counter() - started) * 1000),
+            "error_kind": "unknown",
+            "message_km": f"តេស្តបរាជ័យ: {exc}",
+        }
+    error_code = None
+    if not result.get("ok"):
+        kind = str(result.get("error_kind") or "unknown")
+        missing = not provider_registry.is_configured(provider, settings)
+        error_code = {
+            "auth": "MISSING_KEY" if missing else "INVALID_KEY",
+            "quota": "QUOTA_EXHAUSTED",
+            "rate_limit": "RATE_LIMITED",
+            "model": "MODEL_ERROR",
+            "network": "NETWORK_ERROR",
+        }.get(kind, "UNKNOWN")
+    resumed = _resume_rate_limited_projects(provider) if result.get("ok") else []
+    return {
+        "ok": bool(result.get("ok")),
+        "status": "connected" if result.get("ok") else "error",
+        "provider": provider,
+        "error_code": error_code,
+        "message_km": result.get("message_km") or "",
+        "model_used": result.get("model") or model,
+        "latency_ms": int(result.get("latency_ms") or 0),
+        "resumed_count": len(resumed),
+    }
 
 
 @app.get("/api/settings")
@@ -3699,18 +4158,36 @@ async def get_settings() -> dict[str, Any]:
 
 @app.post("/api/settings/test")
 async def test_settings(body: SettingsBody | None = None) -> dict[str, Any]:
+    # P9: always test the JUST-SAVED key/model. Re-read from SQLite and
+    # migrate a stored legacy model first; never test a stale cached copy.
+    db.migrate_stored_models()
     settings = db.get_settings()
     if body is not None:
         for key, value in body.model_dump().items():
             if value is not None and value != "":
                 settings[key] = value
-    return await llm_provider.test_connection(settings)
+    result = await llm_provider.test_connection(settings)
+    if not result.get("ok"):
+        kind = str(result.get("error_kind") or "unknown")
+        provider = str(result.get("provider") or settings.get("llm_provider") or "")
+        missing = not provider_registry.is_configured(provider, settings)
+        result["error_code"] = {
+            "auth": "MISSING_KEY" if missing else "INVALID_KEY",
+            "quota": "QUOTA_EXHAUSTED",
+            "rate_limit": "RATE_LIMITED",
+            "model": "MODEL_ERROR",
+            "network": "NETWORK_ERROR",
+        }.get(kind, "UNKNOWN")
+    else:
+        result["error_code"] = None
+    result["model_used"] = result.get("model")
+    return result
 
 
 @app.put("/api/settings")
 def put_settings(body: SettingsBody) -> dict[str, Any]:
     updates = {k: v for k, v in body.model_dump().items() if v is not None}
-    for key in ("gemini_api_key", "claude_api_key"):
+    for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key"):
         if key in updates and not str(updates[key]).strip():
             updates.pop(key)
     if "llm_rpm" in updates:
@@ -3719,6 +4196,23 @@ def put_settings(body: SettingsBody) -> dict[str, Any]:
         updates["llm_burst"] = max(1, min(50, int(updates["llm_burst"])))
     if "llm_retries" in updates:
         updates["llm_retries"] = max(1, min(8, int(updates["llm_retries"])))
+    if "gemini_quota_project" in updates:
+        quota_project = str(updates["gemini_quota_project"] or "").strip()
+        if quota_project and not re.fullmatch(r"[A-Za-z0-9-]{1,128}", quota_project):
+            raise HTTPException(status_code=400, detail="Google Cloud quota project ID មិនត្រឹមត្រូវ")
+        updates["gemini_quota_project"] = quota_project
+    if "chunk_seconds" in updates:
+        updates["chunk_seconds"] = max(300, min(600, int(updates["chunk_seconds"])))
+    if "chunk_overlap" in updates:
+        updates["chunk_overlap"] = max(0, min(60, float(updates["chunk_overlap"])))
+    if "llm_batch_size" in updates:
+        updates["llm_batch_size"] = max(30, min(60, int(updates["llm_batch_size"])))
+    if "provider_order" in updates:
+        clean = [str(p).lower() for p in updates["provider_order"] if str(p).lower() in provider_registry.KNOWN_PROVIDERS]
+        if not clean:
+            updates.pop("provider_order")
+        else:
+            updates["provider_order"] = clean
     if "temp_dir" in updates:
         try:
             requested_temp = str(updates["temp_dir"] or "").strip()
@@ -3742,14 +4236,45 @@ def put_settings(body: SettingsBody) -> dict[str, Any]:
         "gemini",
         "claude",
         "ollama",
+        "nllb",
     }:
         raise HTTPException(status_code=400, detail="LLM provider មិនត្រឹមត្រូវ")
     if "tts_provider" in updates and updates["tts_provider"] not in {"edge", "demo", "mms"}:
         raise HTTPException(status_code=400, detail="TTS provider មិនត្រឹមត្រូវ")
+    old_settings = db.get_settings()
     settings = db.save_settings(updates)
+    cleared = 0
+    key_changed = any(
+        key in updates and old_settings.get(key) != updates[key]
+        for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key")
+    )
+    provider_changed = (
+        "llm_provider" in updates
+        and old_settings.get("llm_provider") != updates["llm_provider"]
+    )
+    quota_project_changed = (
+        "gemini_quota_project" in updates
+        and old_settings.get("gemini_quota_project", "") != updates["gemini_quota_project"]
+    )
+    if key_changed or provider_changed or quota_project_changed:
+        # Clear both persisted timers and the dispatcher's process-local
+        # cooldown so new credentials or provider selection take effect.
+        changed_providers = [
+            key.removesuffix("_api_key")
+            for key in ("gemini_api_key", "claude_api_key", "groq_api_key", "openrouter_api_key")
+            if key in updates and old_settings.get(key) != updates[key]
+        ]
+        if provider_changed:
+            provider_registry.clear_cooldowns()
+        elif quota_project_changed:
+            provider_registry.clear_cooldowns(["gemini"])
+        else:
+            provider_registry.clear_cooldowns(changed_providers)
+        cleared = db.clear_rate_limit_cooldowns()
     return {
         "settings": _public_settings(settings),
         "storage_fallback": bool(locals().get("used_fallback", False)),
+        "cooldowns_cleared": cleared,
         "ok": True,
     }
 

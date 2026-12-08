@@ -50,6 +50,28 @@ from utils.title import clean_title  # noqa: E402
 from utils.storage import estimate_workspace_bytes, storage_snapshot  # noqa: E402
 
 
+def setUpModule() -> None:
+    """Point the DB at a fresh temp file with all tables.
+
+    Most pipeline tests mock db access, but a few code paths (translate
+    checkpoints, settings reads, project lookups) still hit SQLite. They
+    used to pass only because the repo had a khmerdub.db lying around;
+    without one SQLite creates an empty file and every query fails with
+    "no such table". ApiRegressionTests manages its own temp DB on top
+    of this one (it saves and restores DB_PATH itself).
+    """
+    global _MODULE_DB_DIR, _ORIGINAL_DB_PATH
+    _MODULE_DB_DIR = tempfile.TemporaryDirectory()
+    _ORIGINAL_DB_PATH = db.DB_PATH
+    db.DB_PATH = Path(_MODULE_DB_DIR.name) / "test.db"
+    db.init_db()
+
+
+def tearDownModule() -> None:
+    db.DB_PATH = _ORIGINAL_DB_PATH
+    _MODULE_DB_DIR.cleanup()
+
+
 class TitleTests(unittest.TestCase):
     def test_strips_upload_junk(self) -> None:
         raw = "【高清】烟火人家 第04集 [ENG SUB] #shorts 1080p"
@@ -672,6 +694,7 @@ class TimingTests(unittest.TestCase):
                         "end": 2.5,
                         "tts_path": "projects/prj_1234567890/tts/clip.mp3",
                         "tts_duration": 1.8,
+                        "text_km_final": "សួស្តី ខ្ញុំជាចុងភៅ។",
                     }],
                     main.ExportBody(),
                 )
@@ -731,7 +754,10 @@ class TimingTests(unittest.TestCase):
                 patch.object(main.media, "probe_duration", return_value=1.0),
                 patch.object(main.subprocess, "run", side_effect=fake_run),
             ):
-                with self.assertRaisesRegex(RuntimeError, "encoder failed"):
+                # A failed render reports a 502 (Khmer message; FFmpeg
+                # stderr goes to the backend log) and leaves the
+                # previous output untouched.
+                with self.assertRaises(main.HTTPException) as failure:
                     main._render_mp4(
                         {"id": "prj_1234567890"},
                         [{
@@ -740,9 +766,12 @@ class TimingTests(unittest.TestCase):
                             "end": 1,
                             "tts_path": "clip.mp3",
                             "tts_duration": 1,
+                            "text_km_final": "សួស្តី",
                         }],
                         main.ExportBody(),
                     )
+                self.assertEqual(failure.exception.status_code, 502)
+                self.assertIn("FFmpeg នាំចេញវីដេអូមិនបានសម្រេច", failure.exception.detail)
 
             self.assertEqual(output.read_bytes(), b"previous valid render")
             self.assertEqual(list(out_dir.iterdir()), [output])
@@ -772,12 +801,13 @@ class TimingTests(unittest.TestCase):
                             "end": 1,
                             "tts_path": "clip.mp3",
                             "tts_duration": 1,
+                            "text_km_final": "សួស្តី",
                         }],
                         main.ExportBody(burn_subtitles=False, quality="original"),
                     )
 
         self.assertEqual(missing_stem.exception.status_code, 409)
-        self.assertIn("original speech will not be mixed", missing_stem.exception.detail)
+        self.assertIn("សំឡេងដើមនឹងមិនត្រូវបានលាយជាមួយសំឡេងខ្មែរទេ", missing_stem.exception.detail)
 
 class SeparationTests(unittest.TestCase):
     def test_demucs_background_output_is_promoted_atomically(self) -> None:
@@ -932,19 +962,29 @@ class TTSFailureTests(unittest.TestCase):
     def test_overlong_speech_retries_at_maximum_rate(self) -> None:
         self.assertEqual(tts_pipeline._faster_rate("+8%"), "+38%")
 
-    def test_reusable_audio_rejects_changed_text_or_voice_hash(self) -> None:
+    def test_reusable_audio_requires_ready_status_and_existing_file(self) -> None:
+        # The hash argument is gone: refine/verify now reset tts_status to
+        # "pending" (and clear tts_path) whenever the text changes, so
+        # reuse is decided by status + the file on disk, not by a hash.
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             clip = root / "tts" / "seg_0.wav"
             clip.parent.mkdir()
             clip.write_bytes(b"wav" + b"0" * 600)
-            segment = {
-                "tts_status": "ready",
-                "tts_path": "tts/seg_0.wav",
-                "tts_hash": "old-hash",
-            }
-            self.assertTrue(tts_pipeline._has_reusable_audio(root, segment, "old-hash"))
-            self.assertFalse(tts_pipeline._has_reusable_audio(root, segment, "new-hash"))
+            ready = {"tts_status": "ready", "tts_path": "tts/seg_0.wav"}
+            self.assertTrue(tts_pipeline._has_reusable_audio(root, ready))
+            self.assertFalse(
+                tts_pipeline._has_reusable_audio(
+                    root, {"tts_status": "pending", "tts_path": "tts/seg_0.wav"}
+                )
+            )
+            self.assertFalse(
+                tts_pipeline._has_reusable_audio(
+                    root, {"tts_status": "ready", "tts_path": "tts/missing.wav"}
+                )
+            )
+            clip.write_bytes(b"tiny")
+            self.assertFalse(tts_pipeline._has_reusable_audio(root, ready))
 
     def test_retry_after_http_date_is_honoured(self) -> None:
         error = RuntimeError("429")
@@ -991,7 +1031,7 @@ class TTSFailureTests(unittest.TestCase):
                     "synthesize_one",
                     new_callable=AsyncMock,
                 ) as synthesize,
-                patch.object(tts_pipeline, "clear_segment_flags") as clear_flags,
+                patch.object(tts_pipeline, "clear_segment_flags_by_kind") as clear_flags,
                 patch.object(tts_pipeline, "add_flag") as add_flag,
                 patch.object(tts_pipeline, "update_segment") as update_segment,
             ):
@@ -1001,7 +1041,7 @@ class TTSFailureTests(unittest.TestCase):
 
         synthesize.assert_not_awaited()
         update_segment.assert_not_called()
-        clear_flags.assert_called_once_with(1)
+        clear_flags.assert_called_once_with(1, {"too_long"})
         add_flag.assert_called_once()
         args = add_flag.call_args.args
         self.assertEqual(args[:3], (1, project_id, "too_long"))
@@ -2110,6 +2150,7 @@ class ApiRegressionTests(unittest.TestCase):
         finally:
             db.save_settings(original)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows drive-letter behaviour")
     def test_settings_temp_drive_root_uses_app_folder(self) -> None:
         original = db.get_settings()["temp_dir"]
         try:
@@ -2120,6 +2161,7 @@ class ApiRegressionTests(unittest.TestCase):
         finally:
             db.save_settings({"temp_dir": original})
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows drive-letter behaviour")
     def test_drive_root_permission_denial_uses_writable_app_data_on_same_drive(self) -> None:
         root_storage = Path("D:\\KhmerDubData")
         fallback = Path(main.config.DATA_DIR) / "temporary" / root_storage.name
@@ -2135,6 +2177,7 @@ class ApiRegressionTests(unittest.TestCase):
         self.assertEqual(actual, fallback)
         self.assertTrue(used_fallback)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows drive-letter behaviour")
     def test_drive_root_permission_denial_uses_user_temp_on_selected_drive(self) -> None:
         root_storage = Path("C:\\KhmerDubData")
         user_temp = Path("C:\\Users\\test\\AppData\\Local\\Temp\\khmerdub")
@@ -2270,7 +2313,12 @@ class ApiRegressionTests(unittest.TestCase):
         ):
             result = asyncio.run(main.resume_project(project["id"]))
 
-        self.assertEqual(result, {"ok": False, "status": "already-running"})
+        # Resume also reports where it would restart from; the point of
+        # this test is that an already-running project skips the probe.
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["status"], "already-running")
+        self.assertIn("resumed_from", result)
+        self.assertIn("skipped_stages", result)
         health_check.assert_not_awaited()
         db.delete_project(project["id"])
 
@@ -2338,6 +2386,87 @@ class ApiRegressionTests(unittest.TestCase):
                 main.export_project(project["id"], main.ExportBody(format="bundle"))
         self.assertIn("សំឡេងខ្មែរ", disabled.exception.detail)
         db.delete_project(project["id"])
+
+    def test_diarize_worker_native_cuda_crash_falls_back_to_cpu(self) -> None:
+        windows = [
+            ({"start": 0.0, "end": 1.0}, np.ones(8000, dtype=np.float32)),
+            ({"start": 1.0, "end": 2.0}, np.zeros(12000, dtype=np.float32)),
+        ]
+        expected = np.ones((2, 192), dtype=np.float32)
+        calls: list[tuple[str, bool]] = []
+
+        def fake_worker(
+            input_path: Path,
+            _output_path: Path,
+            _cache_dir: Path,
+            device: str,
+            *,
+            disable_cudnn: bool = False,
+        ) -> np.ndarray:
+            from pipeline import diarize_worker
+
+            loaded = diarize_worker._load_windows(input_path)
+            self.assertEqual([len(audio) for _, audio in loaded], [8000, 12000])
+            calls.append((device, disable_cudnn))
+            if device == "cuda:0" and not disable_cudnn:
+                raise RuntimeError("Could not load symbol cudnnGetLibConfig")
+            if device == "cuda:0" and disable_cudnn:
+                raise RuntimeError("CUDA driver unavailable")
+            return expected
+
+        with patch.object(diarize_pipeline, "_run_diarize_worker", side_effect=fake_worker):
+            result = diarize_pipeline._encode_windows_isolated(
+                windows,
+                Path("cache"),
+                "cuda:0",
+                work_dir=Path(self._db_dir.name),
+            )
+
+        np.testing.assert_array_equal(result, expected)
+        self.assertEqual(calls, [("cuda:0", False), ("cuda:0", True), ("cpu", False)])
+
+    def test_register_nvidia_runtime_dirs_prefers_torch_cudnn_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            torch_lib = root / "torch" / "lib"
+            torch_lib.mkdir(parents=True)
+            (torch_lib / "cudnn64_9.dll").write_bytes(b"stub")
+            nvidia_cublas = root / "nvidia" / "cublas" / "bin"
+            nvidia_cudnn = root / "nvidia" / "cudnn" / "bin"
+            nvidia_cublas.mkdir(parents=True)
+            nvidia_cudnn.mkdir(parents=True)
+
+            added_dirs: list[str] = []
+            loaded_dlls: list[str] = []
+            orig_registered = stt_provider._DLL_DIRS_REGISTERED
+            orig_preloaded = stt_provider._TORCH_CUDNN_PRELOADED
+            orig_handles = list(stt_provider._DLL_DIRECTORY_HANDLES)
+            orig_dlls = list(stt_provider._CUDA_DLL_HANDLES)
+            try:
+                stt_provider._DLL_DIRS_REGISTERED = False
+                stt_provider._TORCH_CUDNN_PRELOADED = False
+                with (
+                    patch.object(sys, "path", [str(root)]),
+                    patch.object(stt_provider.os, "name", "nt"),
+                    patch.object(
+                        stt_provider.os,
+                        "add_dll_directory",
+                        side_effect=lambda p: added_dirs.append(p) or p,
+                        create=True,
+                    ),
+                    patch("ctypes.WinDLL", side_effect=lambda p: loaded_dlls.append(p) or p, create=True),
+                ):
+                    stt_provider._register_nvidia_runtime_dirs()
+                    stt_provider._register_nvidia_runtime_dirs()
+            finally:
+                stt_provider._DLL_DIRS_REGISTERED = orig_registered
+                stt_provider._TORCH_CUDNN_PRELOADED = orig_preloaded
+                stt_provider._DLL_DIRECTORY_HANDLES[:] = orig_handles
+                stt_provider._CUDA_DLL_HANDLES[:] = orig_dlls
+
+            self.assertEqual(added_dirs, [str(torch_lib), str(nvidia_cublas)])
+            self.assertEqual(loaded_dlls, [str(torch_lib / "cudnn64_9.dll")])
+            self.assertNotIn(str(nvidia_cudnn), added_dirs)
 
     def test_verify_stage_respects_disabled_require_coverage_setting(self) -> None:
         project = db.create_project(title="Verify setting", source_type="upload")

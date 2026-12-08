@@ -1,4 +1,9 @@
 $ErrorActionPreference = "Stop"
+# UTF-8 for the backend so Khmer/Chinese log text never crashes it
+# ('charmap' codec can't encode ...). Python 3.7+ honours PYTHONUTF8.
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
+
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backend = Join-Path $root "backend"
 $frontend = Join-Path $root "frontend"

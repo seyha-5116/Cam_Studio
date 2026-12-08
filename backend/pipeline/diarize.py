@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -13,6 +15,7 @@ import numpy as np
 
 import db
 from db import (
+    clear_segment_flags_by_kind,
     get_segments,
     get_settings,
     get_speakers,
@@ -37,6 +40,16 @@ CLUSTER_DISTANCE_THRESHOLD = 0.85
 SINGLETON_SMOOTHING_MAX_SECONDS = 1.2
 SINGLETON_SMOOTHING_MAX_GAP = 0.25
 COLORS = ("#34d399", "#38bdf8", "#f472b6", "#fbbf24", "#a78bfa", "#fb7185")
+
+# Flag kinds owned by diarization: when a segment's speaker changes, only
+# these kinds may be cleared for that segment. Translation/verification
+# flags (missing_translation, foreign_script, meaning, numbers, glossary),
+# non_dialogue and tts_failed flags belong to other stages and are preserved.
+# NOTE: no diarization flag kind is written anywhere in the codebase today,
+# so in practice this clears nothing and every existing flag survives a
+# speaker reassignment. If diarization ever writes its own flags, add the
+# kind here so a reassignment clears exactly those.
+DIARIZATION_FLAG_KINDS = frozenset({"speaker_changed", "speaker_reassigned"})
 
 
 def available() -> bool:
@@ -145,6 +158,101 @@ def _encode_with_fallback(
         return _encode_windows(cpu_encoder, windows)
 
 
+def _run_diarize_worker(
+    input_path: Path,
+    output_path: Path,
+    cache_dir: Path,
+    device: str,
+    *,
+    disable_cudnn: bool = False,
+) -> np.ndarray:
+    """Run SpeechBrain embedding inference in a child process."""
+    backend = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["KHMERDUB_DIARIZE_CUDNN"] = "0" if disable_cudnn else "1"
+    command = [
+        sys.executable,
+        "-m",
+        "pipeline.diarize_worker",
+        str(input_path),
+        str(output_path),
+        str(cache_dir),
+        device,
+    ]
+    proc = subprocess.run(
+        command,
+        cwd=str(backend),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=2 * 60 * 60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = "\n".join(
+            part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
+        )
+        raise RuntimeError(
+            f"Diarization worker on {device} exited with code {proc.returncode}: {detail[-2000:]}"
+        )
+    if not output_path.is_file():
+        raise RuntimeError("Diarization worker finished without writing embeddings.")
+    with np.load(output_path, allow_pickle=False) as data:
+        return np.asarray(data["embeddings"], dtype=np.float32)
+
+
+def _encode_windows_isolated(
+    windows: list[tuple[dict, np.ndarray]],
+    cache_dir: Path,
+    device: str,
+    work_dir: Path | None = None,
+) -> np.ndarray:
+    """Encode windows in an isolated worker with cuDNN-disabled and CPU fallbacks."""
+    if not windows:
+        return np.empty((0, 0), dtype=np.float32)
+    attempts = (
+        [(device, False), (device, True), ("cpu", False)]
+        if device.startswith("cuda")
+        else [("cpu", False)]
+    )
+    lengths = np.asarray([len(audio) for _, audio in windows], dtype=np.int64)
+    audio_concat = np.concatenate(
+        [np.asarray(audio, dtype=np.float32) for _, audio in windows]
+    )
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="diarize-worker-", dir=str(work_dir) if work_dir else None
+    ) as temp_dir:
+        work = Path(temp_dir)
+        input_path = work / "windows.npz"
+        np.savez(input_path, audio_concat=audio_concat, lengths=lengths)
+        last_error: Exception | None = None
+        for index, (attempt_device, disable_cudnn) in enumerate(attempts):
+            output_path = work / f"embeddings-{index}.npz"
+            try:
+                return _run_diarize_worker(
+                    input_path,
+                    output_path,
+                    cache_dir,
+                    attempt_device,
+                    disable_cudnn=disable_cudnn,
+                )
+            except Exception as exc:
+                last_error = exc
+                LOGGER.warning(
+                    "Diarization worker attempt %d/%d on %s (cudnn=%s) failed: %s",
+                    index + 1,
+                    len(attempts),
+                    attempt_device,
+                    "off" if disable_cudnn else "on",
+                    str(exc)[-1000:],
+                )
+        assert last_error is not None
+        raise last_error
+
+
 def _is_valid_mono16k(path: Path) -> bool:
     """True when path is a mono 16 kHz PCM16 WAV (ingest's full.wav)."""
     try:
@@ -200,9 +308,13 @@ def _encode_windows_cached(
             len(windows),
             len(windows) - len(missing),
         )
-        fresh = _encode_with_fallback(
-            encoder, [windows[i] for i in missing], cache_dir, device
-        )
+        missing_windows = [windows[i] for i in missing]
+        if encoder is None:
+            fresh = _encode_windows_isolated(
+                missing_windows, cache_dir, device, work_dir=cache_path.parent
+            )
+        else:
+            fresh = _encode_with_fallback(encoder, missing_windows, cache_dir, device)
         for index, embedding in zip(missing, fresh):
             cached[keys[index]] = np.asarray(embedding, dtype=np.float32)
     embeddings = np.asarray([cached[key] for key in keys], dtype=np.float32)
@@ -354,10 +466,9 @@ def _diarize_source(
         import torch
 
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        encoder = _load_encoder(cache_dir, device)
         cache_path = work_dir.parent / "audio" / "diarize_embeddings.npz"
         embeddings = _encode_windows_cached(
-            encoder, windows, cache_path, cache_dir, device
+            None, windows, cache_path, cache_dir, device
         )
         tracks = _embedding_tracks(windows, embeddings, sample_rate)
     except Exception as exc:
@@ -564,11 +675,12 @@ def _persist_assignments(
         if segment.get("speaker_id") != new_id or new_id in changed_speakers:
             updates.append((segment["id"], new_id))
     stale_ids = set(old_speakers) - current_ids
+    # Only clear the flag kinds this stage owns. The old code deleted every
+    # flag on a reassigned segment (DELETE FROM segment_flags WHERE
+    # segment_id = ?), which also wiped translation and TTS flags.
+    for segment_id, _ in updates:
+        clear_segment_flags_by_kind(segment_id, DIARIZATION_FLAG_KINDS)
     with db.connect() as conn:
-        for segment_id, _ in updates:
-            conn.execute(
-                "DELETE FROM segment_flags WHERE segment_id = ?", (segment_id,)
-            )
         conn.executemany(
             """UPDATE segments
                SET speaker_id = ?, tts_path = NULL, tts_duration = NULL,

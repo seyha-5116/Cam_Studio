@@ -17,26 +17,56 @@ _MODELS: dict[str, Any] = {}
 _LOG = logging.getLogger(__name__)
 _DLL_DIRECTORY_HANDLES: list[Any] = []
 _CUDA_DLL_HANDLES: list[Any] = []
+_DLL_LOCK = threading.Lock()
+_DLL_DIRS_REGISTERED = False
+_TORCH_CUDNN_PRELOADED = False
 _CUDA_STATUS_LOCK = threading.Lock()
 _CUDA_STATUS: dict[str, Any] | None = None
 
 
 def _register_nvidia_runtime_dirs() -> None:
-    """Make optional NVIDIA pip runtime DLLs visible to Windows loaders."""
+    """Make optional NVIDIA pip runtime DLLs visible to Windows loaders.
+
+    When PyTorch CUDA is installed alongside CTranslate2/nvidia-cudnn-cu12,
+    loading CTranslate2's stripped or newer ``cudnn64_9.dll`` first can cause
+    PyTorch to abort later with ``Could not load symbol cudnnGetLibConfig``.
+    Register ``torch/lib`` and preload its ``cudnn64_9.dll`` first so both
+    CTranslate2 and PyTorch share a compatible cuDNN runtime.
+    """
+    global _DLL_DIRS_REGISTERED, _TORCH_CUDNN_PRELOADED
     if not hasattr(os, "add_dll_directory"):
         return
-    for root in sys.path:
-        package_root = Path(root) / "nvidia"
-        for library in ("cublas", "cudnn", "cuda_nvrtc"):
-            for folder in ("bin", "lib"):
-                directory = package_root / library / folder
-                if directory.is_dir():
+    with _DLL_LOCK:
+        if _DLL_DIRS_REGISTERED:
+            return
+        if os.name == "nt":
+            import ctypes
+
+            for root in sys.path:
+                torch_lib = Path(root) / "torch" / "lib"
+                torch_cudnn = torch_lib / "cudnn64_9.dll"
+                if torch_cudnn.is_file():
                     try:
-                        _DLL_DIRECTORY_HANDLES.append(
-                            os.add_dll_directory(str(directory))
-                        )
+                        _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(str(torch_lib)))
+                        _CUDA_DLL_HANDLES.append(ctypes.WinDLL(str(torch_cudnn)))
+                        _TORCH_CUDNN_PRELOADED = True
+                        break
                     except OSError:
-                        _LOG.debug("Unable to register CUDA library path %s", directory)
+                        _LOG.debug("Unable to preload PyTorch cuDNN from %s", torch_lib)
+        libraries = ("cublas", "cuda_nvrtc") if _TORCH_CUDNN_PRELOADED else ("cublas", "cudnn", "cuda_nvrtc")
+        for root in sys.path:
+            package_root = Path(root) / "nvidia"
+            for library in libraries:
+                for folder in ("bin", "lib"):
+                    directory = package_root / library / folder
+                    if directory.is_dir():
+                        try:
+                            _DLL_DIRECTORY_HANDLES.append(
+                                os.add_dll_directory(str(directory))
+                            )
+                        except OSError:
+                            _LOG.debug("Unable to register CUDA library path %s", directory)
+        _DLL_DIRS_REGISTERED = True
 
 
 def cuda_runtime_status(*, refresh: bool = False) -> dict[str, Any]:

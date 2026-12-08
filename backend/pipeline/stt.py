@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import subprocess
 from pathlib import Path
@@ -13,9 +14,32 @@ from pipeline.base import Reporter, build_timeline, project_dir
 from pipeline.chunker import merge_chunk_segments, plan_chunks
 from providers import media, stt as stt_provider
 
+LOGGER = logging.getLogger(__name__)
+
 CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 MUSIC_MARKERS = ("♪", "♫", "[music]", "[applause]", "[laughter]", "音乐", "音乐声")
+
+# Delay before retrying a failed chunk, and the markers (mirroring
+# providers/stt.py:_cuda_runtime_error) that identify a CUDA failure worth
+# one extra retry on CPU.
+_STT_RETRY_DELAY_SECONDS = 5
+_CUDA_ERROR_MARKERS = ("cuda", "cublas", "cudnn", "cuda driver", "cuda runtime")
+
+
+def _looks_like_cuda_error(exc: BaseException) -> bool:
+    """True when an exception looks like a CUDA/cuDNN failure."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _CUDA_ERROR_MARKERS)
+
+
+def settings_chunk_seconds() -> int:
+    """STT chunk length from Settings, clamped to 5-10 minutes (P7)."""
+    try:
+        seconds = int(db.get_settings().get("chunk_seconds") or config.CHUNK_SECONDS)
+    except (TypeError, ValueError):
+        seconds = config.CHUNK_SECONDS
+    return max(300, min(600, seconds))
 
 
 def classify_non_dialogue(
@@ -120,7 +144,13 @@ async def run(project: dict, report: Reporter) -> None:
 
     chunks = db.get_chunks(pid)
     if not chunks:
-        chunks = plan_chunks(duration)
+        # P7: chunk length comes from Settings (5-10 min segments, small
+        # overlap) instead of the hardcoded config default.
+        chunks = plan_chunks(
+            duration,
+            chunk_seconds=int(settings_chunk_seconds()),
+            overlap=float(db.get_settings().get("chunk_overlap") or config.CHUNK_OVERLAP),
+        )
         db.set_chunks(pid, chunks)
     limit = float(project.get("test_seconds") or 0)
     if limit > 0:
@@ -141,6 +171,12 @@ async def run(project: dict, report: Reporter) -> None:
     chunk_dir.mkdir(parents=True, exist_ok=True)
     language = project.get("language") or "zh"
     settings = db.get_settings()
+    # P7 fast draft: when no explicit Whisper size is set, a fast draft run
+    # uses the tiny model for a quick first pass (the user can re-run at
+    # higher quality afterwards; the choice is stored, never silent).
+    stt_size = settings.get("stt_model")
+    if settings.get("fast_draft") and not stt_size:
+        stt_size = "tiny"
     total = len(chunks)
     done = 0
 
@@ -149,7 +185,7 @@ async def run(project: dict, report: Reporter) -> None:
     # get_model() caches by size/device/compute; later chunks reuse it.
     await asyncio.to_thread(
         stt_provider.get_model,
-        settings.get("stt_model"),
+        stt_size,
         settings.get("stt_device"),
         settings.get("stt_compute"),
     )
@@ -186,55 +222,113 @@ async def run(project: dict, report: Reporter) -> None:
         nonlocal done
         idx = chunk["idx"]
         out_json = chunk_dir / f"chunk_{idx:04d}.json"
+
+        async def _attempt(device: str | None = None, compute: str | None = None):
+            """One transcription attempt; device/compute override the settings.
+
+            Raises TimeoutError / Exception on failure; the caller retries.
+            """
+            # Fast path: decode the window straight from full.wav, no
+            # per-chunk WAV file, no slice + second-decode round-trip.
+            # Fallback: if providers/stt.py is the older copy without
+            # transcribe_window (partial install), slice the chunk and
+            # use transcribe() instead of failing the whole stage.
+            if hasattr(stt_provider, "transcribe_window"):
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        stt_provider.transcribe_window,
+                        full_audio,
+                        start=float(chunk["start"]),
+                        duration=float(chunk["end"]) - float(chunk["start"]),
+                        language=language,
+                        size=stt_size,
+                        device=device if device is not None else settings.get("stt_device"),
+                        compute=compute if compute is not None else settings.get("stt_compute"),
+                    ),
+                    timeout=config.STT_TIMEOUT_SECONDS,
+                )
+                return rows, "full.wav"
+            audio_path = chunk_dir / f"chunk_{idx:04d}.wav"
+            if not audio_path.exists():
+                _slice(media.ensure_ffmpeg(), full_audio, audio_path, float(chunk["start"]), float(chunk["end"]) - float(chunk["start"]))
+            rows = await asyncio.wait_for(
+                asyncio.to_thread(
+                    stt_provider.transcribe,
+                    audio_path,
+                    language=language,
+                    size=stt_size,
+                    device=device if device is not None else settings.get("stt_device"),
+                    compute=compute if compute is not None else settings.get("stt_compute"),
+                ),
+                timeout=config.STT_TIMEOUT_SECONDS,
+            )
+            return rows, audio_path.name
+
+        failure: Exception | None = None
+        rows: list | None = None
+        audio_name = "full.wav"
         async with semaphore:
             db.update_chunk(pid, idx, status="running", stt_status="running", error=None)
             try:
-                # Fast path: decode the window straight from full.wav, no
-                # per-chunk WAV file, no slice + second-decode round-trip.
-                # Fallback: if providers/stt.py is the older copy without
-                # transcribe_window (partial install), slice the chunk and
-                # use transcribe() instead of failing the whole stage.
-                if hasattr(stt_provider, "transcribe_window"):
-                    rows = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            stt_provider.transcribe_window,
-                            full_audio,
-                            start=float(chunk["start"]),
-                            duration=float(chunk["end"]) - float(chunk["start"]),
-                            language=language,
-                            size=settings.get("stt_model"),
-                            device=settings.get("stt_device"),
-                            compute=settings.get("stt_compute"),
-                        ),
-                        timeout=config.STT_TIMEOUT_SECONDS,
-                    )
-                    audio_name = "full.wav"
-                else:
-                    audio_path = chunk_dir / f"chunk_{idx:04d}.wav"
-                    if not audio_path.exists():
-                        _slice(media.ensure_ffmpeg(), full_audio, audio_path, float(chunk["start"]), float(chunk["end"]) - float(chunk["start"]))
-                    rows = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            stt_provider.transcribe,
-                            audio_path,
-                            language=language,
-                            size=settings.get("stt_model"),
-                            device=settings.get("stt_device"),
-                            compute=settings.get("stt_compute"),
-                        ),
-                        timeout=config.STT_TIMEOUT_SECONDS,
-                    )
-                    audio_name = audio_path.name
+                rows, audio_name = await _attempt()
             except asyncio.TimeoutError as exc:
-                db.update_chunk(pid, idx, status="error", stt_status="error", error="timeout")
-                raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: timeout លើស {config.STT_TIMEOUT_SECONDS} វិនាទី") from exc
+                # A timeout (slow chunk, transient stall) gets one retry
+                # after a short delay before the chunk is marked failed.
+                LOGGER.warning(
+                    "STT chunk %d timed out after %ss; retrying once",
+                    idx + 1,
+                    config.STT_TIMEOUT_SECONDS,
+                )
+                await asyncio.sleep(_STT_RETRY_DELAY_SECONDS)
+                try:
+                    rows, audio_name = await _attempt()
+                except Exception as exc2:  # noqa: BLE001 - retried once already
+                    failure = exc2
             except Exception as exc:
-                db.update_chunk(pid, idx, status="error", stt_status="error", error=str(exc))
-                raise RuntimeError(f"ស្តាប់សំឡេងភាគ {idx + 1} បរាជ័យ: {exc}") from exc
-            temporary_json = out_json.with_suffix(".json.tmp")
-            temporary_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-            temporary_json.replace(out_json)
-            db.update_chunk(pid, idx, status="done", stt_status="done", audio_path=audio_name)
+                if _looks_like_cuda_error(exc) and (settings.get("stt_device") or "auto") != "cpu":
+                    # Mirror providers/stt.py:_transcribe: a CUDA failure
+                    # gets one retry on CPU (int8), which also covers the
+                    # case where the provider only falls back for
+                    # device="auto" but the settings asked for "cuda".
+                    LOGGER.warning(
+                        "STT chunk %d hit a CUDA error; retrying once on CPU: %s",
+                        idx + 1,
+                        exc,
+                    )
+                    await asyncio.sleep(_STT_RETRY_DELAY_SECONDS)
+                    try:
+                        rows, audio_name = await _attempt(device="cpu", compute="int8")
+                    except Exception as exc2:  # noqa: BLE001 - CPU retry exhausted
+                        failure = exc2
+                else:
+                    LOGGER.warning(
+                        "STT chunk %d failed; retrying once after %ss: %s",
+                        idx + 1,
+                        _STT_RETRY_DELAY_SECONDS,
+                        exc,
+                    )
+                    await asyncio.sleep(_STT_RETRY_DELAY_SECONDS)
+                    try:
+                        rows, audio_name = await _attempt()
+                    except Exception as exc2:  # noqa: BLE001 - retried once already
+                        failure = exc2
+            if failure is not None:
+                # Only mark the chunk "error" after retries are exhausted.
+                # The chunk stays failed for resume, but the stage continues
+                # with the chunks that did transcribe (skip-and-flag, like
+                # TTS); a missing chunk JSON is simply skipped at merge.
+                db.update_chunk(pid, idx, status="error", stt_status="error", error=str(failure))
+                LOGGER.warning(
+                    "STT chunk %d failed after retries; flagged error and continuing: %s",
+                    idx + 1,
+                    failure,
+                )
+            else:
+                assert rows is not None
+                temporary_json = out_json.with_suffix(".json.tmp")
+                temporary_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+                temporary_json.replace(out_json)
+                db.update_chunk(pid, idx, status="done", stt_status="done", audio_path=audio_name)
         async with progress_lock:
             done += 1
             await report(
@@ -244,8 +338,10 @@ async def run(project: dict, report: Reporter) -> None:
                 substage="stt_chunk",
             )
 
-    # gather() without return_exceptions: the first chunk failure fails the
-    # stage (as before); already-finished chunks stay cached for resume.
+    # _transcribe_chunk no longer raises for a bad chunk: after its retries
+    # it flags that chunk "error" and the stage continues with the rest, so
+    # gather() failing the whole stage on the first bad chunk is gone.
+    # Already-finished chunks stay cached for resume.
     await asyncio.gather(*(_transcribe_chunk(chunk) for chunk in pending))
 
     per_chunk: list[tuple[dict, list[dict]]] = []
@@ -297,6 +393,27 @@ async def run(project: dict, report: Reporter) -> None:
     with db.connect() as conn:
         conn.execute("DELETE FROM segments WHERE project_id = ?", (pid,))
     db.insert_segments(pid, prepared)
+    # P5: counts are persisted the moment STT produces segments, so the
+    # API returns real numbers (never null/"—") from here on.
+    try:
+        db.refresh_project_counts(pid)
+    except Exception:
+        LOGGER.warning("Could not refresh project counts for %s", pid, exc_info=True)
+    # P7: cache the merged STT result under the video hash so a re-run of
+    # the same video can skip transcription entirely (checked by callers
+    # that re-enter this stage; per-chunk JSONs already cover resume).
+    try:
+        from pipeline.base import cache_meta_put, cache_put, video_hash
+
+        source = _source(project)
+        if source is not None:
+            vhash = video_hash(source)
+            cache_path = chunk_dir / "merged_stt.json"
+            cache_path.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+            cache_put(vhash, "stt_segments.json", cache_path)
+            cache_meta_put(vhash, stt_segments=len(merged), stt_model=str(stt_size))
+    except Exception:
+        LOGGER.debug("STT cache store failed", exc_info=True)
     db.clear_flags(pid)
     for row in prepared:
         if row["non_dialogue"]:

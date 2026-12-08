@@ -46,7 +46,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   lastSavedAt: null,
 
   load: async (projectId) => {
-    set({ loading: true, error: null });
+    // F17: clear the stale payload (and any previous error) up front, so
+    // switching projects never briefly shows the old project's segments
+    // while the new one loads. The store already exposes `error` and
+    // `load`, so the editor page can render a Retry button that simply
+    // calls `load(id)` again — load() is safely re-callable because it
+    // resets state at the start of every call.
+    set({ loading: true, error: null, payload: null });
     try {
       const payload = await api.getProject(projectId);
       set({

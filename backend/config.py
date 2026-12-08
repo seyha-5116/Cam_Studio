@@ -55,7 +55,9 @@ WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "auto")
 # Per-chunk inference timeout (seconds) for one STT chunk in pipeline/stt.py.
 STT_TIMEOUT_SECONDS = int(os.getenv("STT_TIMEOUT_SECONDS", "1800"))
 
-CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "120"))
+# P7: processing chunks are 5-10 minute segments with a small overlap
+# (settings chunk_seconds / chunk_overlap override these env defaults).
+CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "300"))
 CHUNK_OVERLAP = float(os.getenv("CHUNK_OVERLAP", "5"))
 
 # Keep translation, refinement, verification, and their estimates in sync.
@@ -117,6 +119,10 @@ STAGE_SOFT_TIMEOUT_SECONDS = max(60, int(os.getenv("STAGE_SOFT_TIMEOUT_SECONDS",
 # progress for this long is failed with a clear Khmer error instead of
 # sitting at 2% forever (yt-dlp bot-check / throttling). Env-overridable.
 DOWNLOAD_TIMEOUT_SECONDS = max(60, int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS", "1800")))
+# P10: a long video (2h+) on a slow connection can legitimately go quiet
+# for a while (retrying fragments, throttled). Never fail a download for
+# no-progress sooner than this floor, however the env value is set.
+DOWNLOAD_NO_PROGRESS_FLOOR_SECONDS = 3600
 
 # Back-translation verification via the configured LLM.
 VERIFY_LLM = os.getenv("VERIFY_LLM", "1").strip() in {"1", "true", "yes", "on"}

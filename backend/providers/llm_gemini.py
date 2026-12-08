@@ -16,7 +16,8 @@ async def complete(
     system: str | None = None,
     *,
     api_key: str,
-    model: str = "gemini-3.5-flash-lite",
+    model: str = "gemini-3.7-flash",
+    quota_project: str | None = None,
     timeout: float = 45,
     client: httpx.AsyncClient | None = None,
 ) -> str | None:
@@ -26,6 +27,7 @@ async def complete(
     if not api_key:
         raise LLMError("auth", "មិនទាន់មាន Gemini API key។")
     payload: dict = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+    headers = {"x-goog-user-project": quota_project} if quota_project else None
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     try:
@@ -33,6 +35,7 @@ async def complete(
             res = await client.post(
                 ENDPOINT.format(model=model),
                 params={"key": api_key},
+                headers=headers,
                 json=payload,
                 timeout=timeout,
             )
@@ -41,6 +44,7 @@ async def complete(
                 res = await owned.post(
                     ENDPOINT.format(model=model),
                     params={"key": api_key},
+                    headers=headers,
                     json=payload,
                 )
     except httpx.HTTPError as exc:

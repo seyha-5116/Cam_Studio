@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  ArrowDown,
+  ArrowUp,
   BadgeCheck,
   Bot,
   Check,
@@ -11,6 +13,7 @@ import {
   EyeOff,
   FlaskConical,
   FolderOpen,
+  Languages,
   Layers,
   Loader2,
   Mic2,
@@ -28,8 +31,9 @@ import { StorageFolderPicker } from "@/components/StorageFolderPicker";
 import { useToast } from "@/components/ToastProvider";
 import { api } from "@/lib/api";
 import { FALLBACK_META } from "@/lib/meta";
-import type { ConnectionTest, Health, Meta, Settings, StorageInfo } from "@/lib/types";
+import type { ConnectionTest, Health, Meta, ProviderInfo, ProviderStatus, ProviderTestResult, Settings, StorageInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { t } from "@/lib/i18n";
 
 const PROVIDERS = [
   {
@@ -64,19 +68,42 @@ const PROVIDERS = [
     tone: "text-violet-300",
     badge: "Local",
   },
+  {
+    id: "nllb",
+    name: "NLLB-200 (Local)",
+    desc: "បកប្រែចិន→ខ្មែរ · មិនបាច់ key · offline បន្ទាប់ពីទាញយក model",
+    icon: Languages,
+    tone: "text-teal-300",
+    badge: "Local",
+  },
 ];
 
 const MODEL_HINT: Record<string, string> = {
   demo: "local-demo",
-  gemini: "gemini-3.5-flash-lite",
+  // F20: gemini-3.7-flash is the model verified working with John's key
+  // (gemini-3.5-flash-lite does not exist for this key).
+  gemini: "gemini-3.7-flash",
   claude: "claude-haiku-5-5",
   ollama: "qwen2.5:7b",
+  nllb: "facebook/nllb-200-distilled-600M",
 };
+
+const OLLAMA_MODELS = ["qwen2.5:7b", "qwen2.5:14b", "llama3.1:8b", "mistral:7b"];
+
+const NLLB_MODELS = [
+  "facebook/nllb-200-distilled-600M",
+  "facebook/nllb-200-distilled-1.3B",
+  "facebook/nllb-200-1.3B",
+  "facebook/nllb-200-3.3B",
+];
 
 const DEFAULTS: Settings = {
   llm_provider: "demo",
-  llm_model: "gemini-3.5-flash-lite",
+  // F20: default model verified working with John's key.
+  llm_model: "gemini-3.7-flash",
+  nllb_model: "facebook/nllb-200-distilled-600M",
   gemini_api_key: "",
+  gemini_quota_project: "",
   claude_api_key: "",
   ollama_url: "http://127.0.0.1:11434",
   tts_provider: "edge",
@@ -111,6 +138,11 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
+  // P9: per-provider status, priority order and per-provider test results.
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [providerPriority, setProviderPriority] = useState<string[]>(PROVIDERS.map((item) => item.id));
+  const [providerTests, setProviderTests] = useState<Record<string, ProviderTestResult | null>>({});
+  const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ConnectionTest | null>(null);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [cleaning, setCleaning] = useState(false);
@@ -118,11 +150,16 @@ export default function SettingsPage() {
 
   const load = async () => {
     try {
-      const [settingsData, metaData, healthData] = await Promise.all([
+      const [settingsData, metaData, healthData, providersData] = await Promise.all([
         api.settings(),
         api.meta().catch(() => FALLBACK_META),
         api.health().catch(() => null),
+        api.getProviders().catch(() => null),
       ]);
+      if (providersData) {
+        setProviders(providersData.providers);
+        if (providersData.priority?.length) setProviderPriority(providersData.priority);
+      }
       const loadedForm = { ...DEFAULTS, ...settingsData.settings };
       setForm(loadedForm);
       setSavedForm(loadedForm);
@@ -142,6 +179,22 @@ export default function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // P9: the processing page links here as /settings?setup=1#ai-provider.
+  // Scroll to the AI Provider section once the page has loaded.
+  useEffect(() => {
+    if (loading) return;
+    try {
+      if (
+        window.location.hash === "#ai-provider" ||
+        new URLSearchParams(window.location.search).get("setup") === "1"
+      ) {
+        document.getElementById("ai-provider")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    } catch {
+      /* no hash/scroll support — stay at the top */
+    }
+  }, [loading]);
+
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setForm((current) => ({ ...current, [key]: value }));
   };
@@ -159,6 +212,60 @@ export default function SettingsPage() {
           ? MODEL_HINT[provider]
           : current.llm_model,
     }));
+  };
+
+  // P9: test ONE provider immediately and show the result + model_used.
+  const testProviderNow = async (provider: string, afterSave = false) => {
+    if (provider === "demo") return;
+    setTestingProvider(provider);
+    try {
+      const result = await api.testProvider(provider);
+      setProviderTests((current) => ({ ...current, [provider]: result }));
+      setProviders((current) =>
+        current.map((info) =>
+          info.id === provider
+            ? { ...info, status: result.ok ? "connected" : "error", model_used: result.model_used }
+            : info
+        )
+      );
+      if (result.ok) {
+        setStatus((current) => (current ? { ...current, llm_live: true } : current));
+        toast(
+          "success",
+          `${result.model_used || provider} · ${result.latency_ms ?? "?"}ms — ${result.message_km}`,
+          afterSave ? t("settings", "revalidated") : t("settings", "testOk")
+        );
+        if (afterSave) {
+          const resumedCount = Number(result.resumed_count || 0);
+          if (resumedCount > 0) {
+            toast(
+              "success",
+              `${resumedCount} paused project(s) resumed from saved progress.`,
+              "Processing continued"
+            );
+          }
+        }
+      } else {
+        toast("error", result.message_km, t("settings", "testFailed"));
+      }
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : "មិនអាចតេស្តបានទេ");
+    } finally {
+      setTestingProvider(null);
+    }
+  };
+
+  // P9: move a provider up/down in the priority order and persist it.
+  const moveProvider = (providerId: string, delta: -1 | 1) => {
+    const next = [...providerPriority];
+    const idx = next.indexOf(providerId);
+    const swap = idx + delta;
+    if (idx < 0 || swap < 0 || swap >= next.length) return;
+    [next[idx], next[swap]] = [next[swap], next[idx]];
+    setProviderPriority(next);
+    void api
+      .saveProviders({ priority: next })
+      .catch(() => toast("error", "មិនអាចរក្សាទុកលំដាប់អាទិភាពបានទេ"));
   };
 
   const save = async () => {
@@ -181,6 +288,13 @@ export default function SettingsPage() {
       setForm(saved);
       setSavedForm(saved);
       toast("success", "បានរក្សាទុកការកំណត់", "ជោគជ័យ");
+      // P9: after saving a new key / model / provider, re-validate right
+      // away so "key changed but still not connected" cannot persist
+      // silently — the fresh test result replaces the old status.
+      const keyOrModelChanged = ["gemini_api_key", "gemini_quota_project", "claude_api_key", "llm_model", "llm_provider", "nllb_model", "ollama_url"].some(
+        (key) => key in changes
+      );
+      if (keyOrModelChanged) void testProviderNow(saved.llm_provider, true);
       void api.storage().then(setStorage).catch(() => undefined);
       void api.health().then((healthData) => setStatus({
         ffmpeg: Boolean(healthData.ffmpeg),
@@ -242,7 +356,9 @@ export default function SettingsPage() {
       }
     } catch (err) {
       toast("error", err instanceof Error ? err.message : "មិនអាចតេស្តបានទេ", "ការភ្ជាប់បរាជ័យ", {
-        action: { label: "ពិនិត្យ backend", onClick: () => window.open("/api/health", "_blank") },
+        // F22: "/api/health" does not exist as a Next route — the backend
+        // health endpoint is reached through the backend proxy.
+        action: { label: "ពិនិត្យ backend", onClick: () => window.open("/backend-proxy/api/health", "_blank") },
       });
     } finally {
       setTesting(false);
@@ -269,7 +385,7 @@ export default function SettingsPage() {
       : true;
   const llmNetworkLive = testResult ? testResult.ok : Boolean(health?.llm_live ?? status?.llm_live);
   const llmStatusLabel = form.llm_provider === "demo"
-    ? "Demo mode"
+    ? "របៀបសាកល្បង (Demo)"
     : form.llm_provider === "ollama"
       ? llmNetworkLive ? "ភ្ជាប់ Ollama" : "មិនទាន់ភ្ជាប់ Ollama"
       : llmNetworkLive
@@ -280,6 +396,24 @@ export default function SettingsPage() {
     : form.llm_provider === "ollama"
       ? "ពិនិត្យ Ollama URL និងបើក ollama serve"
       : providerKeySet ? "ពិនិត្យអ៊ីនធឺណិត និង firewall; key នៅតែបានរក្សាទុក" : "បញ្ចូល API key ក្នុង Settings";
+
+  // P9: per-provider status — live provider list first, local fallback
+  // second (demo always works offline; the active provider follows the
+  // existing llm_live / key-set logic when the endpoint is unavailable).
+  const providerStatusFor = (providerId: string): ProviderStatus => {
+    const info = providers.find((item) => item.id === providerId);
+    if (info) return info.status;
+    if (providerId === "demo") return "connected";
+    if (providerId !== form.llm_provider) return "not_connected";
+    if (llmNetworkLive) return "connected";
+    return providerKeySet ? "error" : "not_connected";
+  };
+  const providerStatusKm = (providerStatus: ProviderStatus) =>
+    providerStatus === "connected"
+      ? t("settings", "connected")
+      : providerStatus === "error"
+        ? t("settings", "hasProblem")
+        : t("settings", "notConnected");
 
   return (
     <div className="page-enter">
@@ -313,7 +447,7 @@ export default function SettingsPage() {
             </p>
             <label className="mt-4 block font-khmer text-[12px] text-white/50">ថតសម្រាប់ដំណើរការឯកសារ</label>
             <div className="mt-1.5 flex gap-2">
-              <input value={form.temp_dir || ""} onChange={(event) => update("temp_dir", event.target.value)} placeholder="C:\\Users\\You\\AppData\\Local\\Temp\\khmerdub" className="input min-w-0 flex-1" />
+              <input value={form.temp_dir || ""} onChange={(event) => update("temp_dir", event.target.value)} placeholder="C:\\Users\\You\\AppData\\Local\\Temp\\CamDubTemp" className="input min-w-0 flex-1" />
               <button onClick={() => setBrowseOpen(true)} className="btn btn-ghost shrink-0 font-khmer" type="button"><FolderOpen size={15} /><span>ជ្រើសថាស</span></button>
             </div>
             <p className="mt-1 font-khmer text-[11px] text-white/30">ជ្រើសថាស រកមើលថត ឬបង្កើតថត CamDubTemp ដោយចុចម្ដង។</p>
@@ -333,18 +467,18 @@ export default function SettingsPage() {
             </button>
           </div>
 
-          <div className="panel p-5">
+          <div id="ai-provider" className="panel scroll-mt-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <div className="grid h-9 w-9 place-items-center rounded-xl border border-emerald-400/25 bg-emerald-400/10 text-emerald-300">
                   <Sparkles size={16} />
                 </div>
                 <div>
-                  <div className="font-khmer text-[13px] font-medium text-white/85">
-                    AI Provider — បកប្រែ & Refine
+                  <div className="font-khmer text-[13px] font-medium leading-[1.7] text-white/85">
+                    {t("settings", "aiProvider")} <span className="text-white/50">/ {t("settings", "aiProviderEn")}</span> — បកប្រែ &amp; Refine
                   </div>
-                  <div className="text-[12px] text-white/40">
-                    ប្រើសម្រាប់ដំណាក់កាលបកប្រែ និងកែសម្រួលភាសា
+                  <div className="font-khmer text-[12px] leading-[1.7] text-white/40">
+                    {t("settings", "aiProviderDesc")}
                   </div>
                 </div>
               </div>
@@ -398,6 +532,91 @@ export default function SettingsPage() {
               })}
             </div>
 
+            <div className="mt-5 rounded-2xl border border-white/[0.07] bg-black/20 p-3.5">
+              <div className="font-khmer text-[12.5px] font-medium leading-[1.7] text-white/75">
+                {t("settings", "priority")}
+              </div>
+              <p className="mt-1 font-khmer text-[11.5px] leading-[1.7] text-white/40">
+                {t("settings", "priorityHint")}
+              </p>
+              <div className="mt-2.5 space-y-2">
+                {providerPriority.map((providerId, index) => {
+                  const info = PROVIDERS.find((item) => item.id === providerId);
+                  const providerStatus = providerStatusFor(providerId);
+                  const test = providerTests[providerId];
+                  const testing = testingProvider === providerId;
+                  return (
+                    <div
+                      key={providerId}
+                      className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2.5"
+                    >
+                      <span className="text-[12px] font-semibold text-white/60">{index + 1}</span>
+                      <span className="font-khmer text-[12.5px] leading-[1.7] text-white/80">
+                        {info?.name ?? providerId}
+                      </span>
+                      <span
+                        className={cn(
+                          "chip text-[11px]",
+                          providerStatus === "connected"
+                            ? "chip-jade"
+                            : providerStatus === "error"
+                              ? "chip-rose"
+                              : "chip-gold"
+                        )}
+                      >
+                        {providerStatusKm(providerStatus)}
+                      </span>
+                      <span className="ml-auto flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => moveProvider(providerId, -1)}
+                          disabled={index === 0}
+                          aria-label={t("settings", "moveUp")}
+                          className="grid h-7 w-7 place-items-center rounded-lg border border-white/10 text-white/60 hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowUp size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveProvider(providerId, 1)}
+                          disabled={index === providerPriority.length - 1}
+                          aria-label={t("settings", "moveDown")}
+                          className="grid h-7 w-7 place-items-center rounded-lg border border-white/10 text-white/60 hover:text-white disabled:opacity-30"
+                        >
+                          <ArrowDown size={13} />
+                        </button>
+                        {providerId !== "demo" ? (
+                          <button
+                            type="button"
+                            onClick={() => void testProviderNow(providerId)}
+                            disabled={testing}
+                            className="btn btn-soft btn-sm"
+                          >
+                            {testing ? <Loader2 size={13} className="animate-spin" /> : null}
+                            <span className="font-khmer">
+                              {testing ? t("settings", "testingKey") : t("settings", "testKey")}
+                            </span>
+                          </button>
+                        ) : null}
+                      </span>
+                      {test ? (
+                        <div
+                          className={cn(
+                            "w-full font-khmer text-[11.5px] leading-[1.7]",
+                            test.ok ? "text-emerald-200/80" : "text-rose-200/80"
+                          )}
+                        >
+                          {test.message_km}
+                          {test.model_used ? ` · ${t("settings", "modelUsed")}: ${test.model_used}` : ""}
+                          {test.latency_ms != null ? ` · ${test.latency_ms}ms` : ""}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="mt-5 space-y-4">
               <div>
                 <label className="mb-1.5 block font-khmer text-[12px] text-white/50">
@@ -444,6 +663,25 @@ export default function SettingsPage() {
                       {showKeys.gemini ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
                   </div>
+                  {form.gemini_api_key_set && !form.gemini_api_key ? (
+                    <p className="mt-1.5 font-khmer text-[11px] leading-[1.7] text-emerald-300/70">
+                      {t("settings", "keySavedMasked")}
+                    </p>
+                  ) : null}
+                  <label className="mt-3 block font-khmer text-[12px] text-white/50">
+                    Google Cloud quota project ID (optional)
+                  </label>
+                  <input
+                    value={form.gemini_quota_project}
+                    onChange={(event) => update("gemini_quota_project", event.target.value)}
+                    placeholder="my-google-cloud-project"
+                    className="input mt-1"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <p className="mt-1 font-khmer text-[11px] leading-[1.7] text-white/40">
+                    Sends x-goog-user-project with Gemini requests. The project must have Gemini API enabled and grant this caller Service Usage Consumer.
+                  </p>
                 </div>
               )}
 
@@ -480,13 +718,18 @@ export default function SettingsPage() {
                       {showKeys.claude ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
                   </div>
+                  {form.claude_api_key_set && !form.claude_api_key ? (
+                    <p className="mt-1.5 font-khmer text-[11px] leading-[1.7] text-emerald-300/70">
+                      {t("settings", "keySavedMasked")}
+                    </p>
+                  ) : null}
                 </div>
               )}
 
               {form.llm_provider === "ollama" && (
                 <div>
                   <label className="mb-1.5 block font-khmer text-[12px] text-white/50">
-                    Ollama URL
+                    {t("settings", "ollamaUrl")}
                   </label>
                   <input
                     value={form.ollama_url}
@@ -495,6 +738,57 @@ export default function SettingsPage() {
                     className="input"
                     spellCheck={false}
                   />
+                  <label className="mb-1.5 mt-3 block font-khmer text-[12px] text-white/50">
+                    {t("settings", "ollamaModel")}
+                  </label>
+                  <select
+                    value={OLLAMA_MODELS.includes(form.llm_model) ? form.llm_model : "custom"}
+                    onChange={(event) => {
+                      if (event.target.value !== "custom") update("llm_model", event.target.value);
+                    }}
+                    className="select"
+                  >
+                    {OLLAMA_MODELS.map((model) => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                    <option value="custom">ផ្ទាល់ខ្លួន… (កែក្នុងប្រអប់ «ឈ្មោះ Model» ខាងលើ)</option>
+                  </select>
+                </div>
+              )}
+
+              {form.llm_provider === "nllb" && (
+                <div>
+                  <label className="mb-1.5 block font-khmer text-[12px] text-white/50">
+                    NLLB Model (មិនបាច់ key)
+                  </label>
+                  <select
+                    value={NLLB_MODELS.includes(form.nllb_model) ? form.nllb_model : "custom"}
+                    onChange={(event) => {
+                      if (event.target.value !== "custom") update("nllb_model", event.target.value);
+                    }}
+                    className="select"
+                  >
+                    {NLLB_MODELS.map((model) => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                    <option value="custom">ផ្ទាល់ខ្លួន… (កែក្នុងប្រអប់ខាងក្រោម)</option>
+                  </select>
+                  <input
+                    value={form.nllb_model}
+                    onChange={(event) => update("nllb_model", event.target.value)}
+                    placeholder="facebook/nllb-200-distilled-600M"
+                    className="input mt-2"
+                    spellCheck={false}
+                  />
+                  <p className="mt-1.5 font-khmer text-[11px] leading-[1.7] text-white/40">
+                    600M = លឿនបំផុត (ទាញយក ~2.4GB) · 1.3B = ល្អបំផុតដែលបានសាក
+                    (ទាញយក ~5.1GB, RAM ~6GB) · 3.3B = ទាញយក ~17.6GB, ត្រូវ RAM 16GB។
+                    លើកដំបូងត្រូវការ internet ដើម្បីទាញយក model។
+                  </p>
                 </div>
               )}
 
@@ -920,7 +1214,7 @@ export default function SettingsPage() {
               {[
                 "API keys រក្សាទុកក្នុង SQLite ម៉ាស៊ីនរបស់អ្នក",
                 "ឯកសារវីដេអូមិនចេញក្រៅឡើយ",
-                "Demo mode ដំណើរការ offline ទាំងស្រុង",
+                "របៀបសាកល្បង (Demo) ដំណើរការ offline ទាំងស្រុង",
                 "អាចបិទ TTS ខាងក្រៅ ដោយជ្រើស demo tone",
               ].map((item) => (
                 <li key={item} className="flex items-start gap-2">

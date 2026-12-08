@@ -69,14 +69,16 @@ def write_srt(path: Path, segments: list[dict], field: str = "text_km_final") ->
 
     lines: list[str] = []
     visible = [seg for seg in segments if not seg.get("non_dialogue")]
-    for i, seg in enumerate(visible, start=1):
+    cue_no = 0
+    for seg in visible:
         text = (seg.get(field) or seg.get("text_km_draft") or "").strip()
         if not text:
             continue
         times = _time_pair(seg)
         if times is None:
             continue
-        lines.append(str(i))
+        cue_no += 1
+        lines.append(str(cue_no))
         lines.append(f"{stamp(times[0])} --> {stamp(times[1])}")
         lines.append(text)
         lines.append("")
@@ -93,18 +95,23 @@ def write_vtt(path: Path, segments: list[dict], field: str = "text_km_final") ->
         minutes = int((value % 3600) // 60)
         seconds = int(value % 60)
         millis = int(round((value - int(value)) * 1000))
+        if millis == 1000:
+            seconds += 1
+            millis = 0
         return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
     lines = ["WEBVTT", ""]
     visible = [seg for seg in segments if not seg.get("non_dialogue")]
-    for i, seg in enumerate(visible, start=1):
+    cue_no = 0
+    for seg in visible:
         text = (seg.get(field) or seg.get("text_km_draft") or "").strip()
         if not text:
             continue
         times = _time_pair(seg)
         if times is None:
             continue
-        lines.append(str(i))
+        cue_no += 1
+        lines.append(str(cue_no))
         lines.append(f"{stamp(times[0])} --> {stamp(times[1])}")
         lines.append(text)
         lines.append("")

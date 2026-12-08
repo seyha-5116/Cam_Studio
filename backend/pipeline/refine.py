@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 
 import config
@@ -16,7 +17,9 @@ from db import (
 )
 from pipeline.base import Reporter, clean_foreign_script, style_text
 from providers import llm
+from providers.llm_errors import LLMError
 
+LOGGER = logging.getLogger(__name__)
 KHMER_RE = re.compile(r"[\u1780-\u17ff]")
 FOREIGN_SCRIPT_RE = re.compile(r"[\u0e00-\u0eff\u0980-\u09ff\u1200-\u137f\u3400-\u9fff]")
 BATCH = config.LLM_BATCH_SIZE
@@ -202,14 +205,25 @@ async def run(project: dict, report: Reporter) -> None:
             for seg in batch
         ):
             refined = {seg["idx"]: seg["text_km_final"] for seg in batch}
-        else:
-            refined = (
-                await _refine_batch(
+        elif live:
+            try:
+                refined = await _refine_batch(
                     batch, style, gloss, settings, context_before, context_after
                 )
-                if live
-                else None
-            )
+            except LLMError as exc:
+                # An LLMError from llm.complete used to propagate and fail
+                # the whole stage. Catch it per batch and fall back to
+                # style_text for that batch, exactly like the existing
+                # `refined is None` (bad JSON) path below.
+                LOGGER.warning(
+                    "Refine batch %s-%s failed (%s); falling back to style_text",
+                    batch[0]["idx"] + 1 if batch else "?",
+                    batch[-1]["idx"] + 1 if batch else "?",
+                    exc,
+                )
+                refined = None
+        else:
+            refined = None
         return batch, refined
 
     async def guarded_refine(start: int, end: int):

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
+import time
 from pathlib import Path
 
 import config
@@ -14,6 +16,7 @@ from providers import stt as stt_provider
 from utils.estimate import language_vote
 from utils.storage import GIB, estimate_workspace_bytes
 
+LOGGER = logging.getLogger(__name__)
 THUMB_NAME = "thumbnail.jpg"
 
 
@@ -39,15 +42,65 @@ async def _download(project: dict, report: Reporter) -> Path | None:
         reverse=True,
     )
     if existing:
-        return existing[0]
+        # A resumed/reused file is only trusted after a completeness probe:
+        # a truncated file left by a killed download still has a plausible
+        # name and size, but its duration is 0 / unreadable. Treat such a
+        # file as missing and re-download instead of trusting it.
+        candidate = existing[0]
+        info = await asyncio.to_thread(media.probe, candidate)
+        duration = info.get("duration") if info else None
+        complete = bool(duration and duration > 0)
+        if complete:
+            meta = project.get("source_meta") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            expected_mb = meta.get("size_mb") if isinstance(meta, dict) else None
+            if expected_mb:
+                expected_bytes = float(expected_mb) * 1024 * 1024
+                if candidate.stat().st_size < expected_bytes * 0.95:
+                    LOGGER.warning(
+                        "Reused source %s is truncated (%d bytes, expected ~%d); re-downloading",
+                        candidate.name,
+                        candidate.stat().st_size,
+                        int(expected_bytes),
+                    )
+                    complete = False
+        if complete:
+            return candidate
+        LOGGER.warning(
+            "Reused source %s failed the completeness probe (duration=%s); "
+            "treating it as missing and re-downloading",
+            candidate.name,
+            duration,
+        )
+        try:
+            candidate.unlink()
+        except OSError:
+            LOGGER.warning("Could not delete truncated source %s", candidate.name, exc_info=True)
+        # Any .part files are left in place so yt-dlp can resume from them.
     url = project.get("source_url")
     if not url:
         return None
 
     loop = asyncio.get_running_loop()
+    started_at = time.monotonic()
+    # Last real yt-dlp progress, updated by the hook below (worker thread).
+    # The heartbeat reports from this so the UI shows what is actually
+    # happening instead of a flat 2%.
+    progress_state: dict[str, float | str] = {
+        "last_message": "កំពុងចាប់ផ្តើមទាញយក…",
+        "last_at": started_at,
+        "last_pct": 0.0,
+    }
 
     def hook(pct: float, message: str) -> None:
         # yt-dlp progress runs in a worker thread; schedule a safe DB update.
+        progress_state["last_message"] = message
+        progress_state["last_at"] = time.monotonic()
+        progress_state["last_pct"] = pct
         loop.call_soon_threadsafe(lambda: db.update_project(pid, progress=int(min(10, pct / 10))))
 
     meta = project.get("source_meta") or {}
@@ -74,17 +127,40 @@ async def _download(project: dict, report: Reporter) -> Path | None:
     # throttling, info fetch), the UI used to sit silently at 2% for
     # hours. Re-report every 30s so the stage visibly stays alive, and
     # fail loudly after DOWNLOAD_TIMEOUT_SECONDS instead of hanging.
+    # The heartbeat now reports elapsed time, how long it has been since
+    # the last real progress, and the last progress message, instead of a
+    # flat 2. (media.download_video tries the player clients in order
+    # web -> android_music -> android, but it does not report which client
+    # is currently being tried, so the heartbeat cannot name the client;
+    # the elapsed/idle times show which attempt is stalling.)
     async def _heartbeat() -> None:
         try:
             while True:
                 await asyncio.sleep(30)
-                await report(2, substage="download", force=True)
+                elapsed = int(time.monotonic() - started_at)
+                idle = int(time.monotonic() - float(progress_state["last_at"]))
+                last_message = str(progress_state["last_message"])
+                await report(
+                    2,
+                    substage=(
+                        "download · "
+                        f"កន្លង {elapsed // 60} នាទី {elapsed % 60} វិនាទី · "
+                        f"គ្មានចលនា {idle} វិនាទី · {last_message}"
+                    ),
+                    force=True,
+                )
         except asyncio.CancelledError:
             pass
 
     heartbeat = asyncio.create_task(_heartbeat())
     try:
-        timeout = int(getattr(config, "DOWNLOAD_TIMEOUT_SECONDS", 1800))
+        # P10: long videos (2h+) must not die on a short timeout. The
+        # watchdog is a *no-progress* timeout, floored at one hour, so a
+        # slow-but-moving download is never killed for being slow.
+        timeout = max(
+            int(getattr(config, "DOWNLOAD_TIMEOUT_SECONDS", 1800)),
+            int(getattr(config, "DOWNLOAD_NO_PROGRESS_FLOOR_SECONDS", 3600)),
+        )
         path = await asyncio.wait_for(
             asyncio.to_thread(media.download_video, url, folder, progress=hook),
             timeout=timeout,
@@ -92,7 +168,7 @@ async def _download(project: dict, report: Reporter) -> Path | None:
     except asyncio.TimeoutError as exc:
         raise RuntimeError(
             "ការទាញយកវីដេអូពី YouTube យូរពេក (លើស "
-            f"{int(getattr(config, 'DOWNLOAD_TIMEOUT_SECONDS', 1800)) // 60} នាទី) ហើយត្រូវបានបញ្ឈប់។ "
+            f"{timeout // 60} នាទី) ហើយត្រូវបានបញ្ឈប់។ "
             "YouTube អាចកំពុងទប់ស្កាត់ (bot check / throttling)។ "
             "សូមទាញយកវីដេអូជា MP4 នៅលើកុំព្យូទ័ររបស់អ្នក ហើយ upload ឯកសារចូល CamDub Studio ជំនួសឱ្យដាក់លីង។"
         ) from exc

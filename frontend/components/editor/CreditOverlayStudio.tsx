@@ -144,6 +144,40 @@ export function CreditOverlayStudio({ projectId, design, onChange, onPreviewEffe
     apply({ ...patch, ...clampCreatorPosition(design.creatorX, design.creatorY, next) });
   };
 
+  // F28: distinct live preview of the selected border style, using the
+  // same mapping as the stage badge (VideoStage CreatorMark): "double"
+  // renders a real CSS double border, "gradient" renders a colour-
+  // gradient border via border-image — neither falls through to "solid"
+  // any more. The picker options are kept (not removed).
+  const borderPreviewStyle: CSSProperties =
+    design.creatorBorderStyle === "gradient"
+      ? {
+          borderWidth: `${Math.max(2, design.creatorBorderWidth)}px`,
+          borderStyle: "solid",
+          borderImageSource:
+            "linear-gradient(90deg, #22d3ee, #a78bfa, #f472b6, #fbbf24, #22d3ee)",
+          borderImageSlice: 1,
+        }
+      : design.creatorBorderStyle === "double"
+        ? {
+            borderWidth: `${Math.max(3, design.creatorBorderWidth)}px`,
+            borderStyle: "double",
+            borderColor: design.creatorBorderColor,
+          }
+        : design.creatorBorderStyle === "dashed"
+          ? {
+              borderWidth: `${Math.max(1, design.creatorBorderWidth)}px`,
+              borderStyle: "dashed",
+              borderColor: design.creatorBorderColor,
+            }
+          : design.creatorBorderStyle === "none"
+            ? { borderWidth: 0 }
+            : {
+                borderWidth: `${Math.max(1, design.creatorBorderWidth)}px`,
+                borderStyle: "solid",
+                borderColor: design.creatorBorderColor,
+              };
+
   return (
     <section className="mt-4 overflow-hidden rounded-2xl border border-white/[0.07] bg-gradient-to-br from-white/[0.035] to-transparent">
       <div className="flex flex-wrap items-center gap-2 px-3 py-3">
@@ -220,6 +254,14 @@ export function CreditOverlayStudio({ projectId, design, onChange, onPreviewEffe
             <div className="text-xs font-medium text-white/70">Badge frame</div>
             <label className="flex items-center gap-2 text-xs text-white/65"><input type="checkbox" checked={design.creatorBorderEnabled} onChange={(e) => apply({ creatorBorderEnabled: e.target.checked })} className="accent-cyan-300" /> Animated light border</label>
             <label className="block text-xs text-white/60">Border style<select className="select mt-1.5 text-xs" value={design.creatorBorderStyle} onChange={(e) => apply({ creatorBorderStyle: e.target.value as EditorDesign["creatorBorderStyle"], creatorBorderEnabled: e.target.value !== "none" })}><option value="none">None</option><option value="solid">Solid light runner</option><option value="dashed">Segmented / dashed</option><option value="double">Double light</option><option value="gradient">Gradient / rainbow</option></select></label>
+            {/* F28: live preview so "double" and "gradient" are visibly
+                distinct from "solid" right here in the picker. */}
+            <div className="rounded-lg border border-white/[0.07] bg-black/20 p-2.5">
+              <div className="mb-1.5 text-xs text-white/60">មើលជាមុន — ស៊ុមដែលបានជ្រើស</div>
+              <div className="flex h-10 items-center justify-center rounded-lg bg-black/40 px-3 font-khmer text-[12px] text-white/75" style={borderPreviewStyle}>
+                CamDub Studio
+              </div>
+            </div>
             <label className="block text-xs text-white/60">Border thickness · {design.creatorBorderWidth}px<input className="mt-2 w-full accent-cyan-300" type="range" min="0" max="8" step="1" value={design.creatorBorderWidth} onChange={(e) => apply({ creatorBorderWidth: Number(e.target.value) })} /></label>
             <label className="block text-xs text-white/60">Badge width · {design.creatorBadgeWidth}%<input className="mt-2 w-full accent-cyan-300" type="range" min="20" max="90" step="1" value={design.creatorBadgeWidth} onChange={(e) => setBadgeSize({ creatorBadgeWidth: Number(e.target.value) })} /></label>
             <label className="block text-xs text-white/60">Badge height · {design.creatorBadgeHeight}%<input className="mt-2 w-full accent-cyan-300" type="range" min="5" max="24" step="1" value={design.creatorBadgeHeight} onChange={(e) => setBadgeSize({ creatorBadgeHeight: Number(e.target.value) })} /></label>

@@ -14,7 +14,6 @@ from db import (
     add_flag_exemptions,
     add_version,
     clear_flag_exemptions,
-    clear_flags,
     clear_flags_by_kind,
     clear_repair_review,
     clear_segment_flags_by_kind,
@@ -39,7 +38,7 @@ FOREIGN_SCRIPT_RE = re.compile(r"[\u0e00-\u0eff\u0980-\u09ff\u1200-\u137f\u3400-
 # amount (1000), not "1" and "000" — the old pattern flagged every
 # comma-formatted number as a mismatch.
 NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
-CHINESE_AMOUNT_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*([万萬亿億])(?:\s*([\d,]+(?:\.\d+)?))?")
+CHINESE_AMOUNT_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*([万萬亿億])(?:\s*(\d[\d,]*(?:\.\d+)?))?")
 KHMER_DIGIT_TRANSLATION = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
 # Khmer number words (longest first when matching) and large-number units.
 # "5.5លាន" and "ប្រាំលានកន្លះ" both mean 5,500,000; a bare "ប្រាំ" means 5.
@@ -158,6 +157,12 @@ AUTO_REPAIR_MAX_ATTEMPTS = 3
 # human edits the text.
 REPAIR_FAIL_LIMIT = 2
 TRANSLATION_FLAG_KINDS = {"missing_translation", "foreign_script", "meaning", "numbers", "glossary"}
+# The deterministic flag kinds refresh_basic_flags() owns (and re-derives).
+# run() clears ONLY these at the start of a verify pass, so flags written by
+# other stages — tts_failed and too_long from the TTS stage, and LLM
+# "meaning" verdicts — survive a re-run instead of being wiped by the old
+# clear_flags(pid) call that deleted every flag for the project.
+DETERMINISTIC_FLAG_KINDS = ["missing_translation", "foreign_script", "length", "numbers", "glossary"]
 
 SYSTEM = (
     "You verify movie subtitle translations. For each pair compare the Chinese "
@@ -239,6 +244,9 @@ def _basic_flags(
     source_amounts = []
     for match in CHINESE_AMOUNT_RE.finditer(source):
         amount, unit, remainder = match.groups()
+        # A lone comma before 万/億 (e.g. ',万' from STT) must not crash float().
+        if not amount.replace(",", "").strip():
+            continue
         multiplier = 100_000_000 if unit in {"亿", "億"} else 10_000
         total = float(amount.replace(",", "")) * multiplier
         if remainder:
@@ -323,7 +331,6 @@ def _safe_int(value: Any) -> int:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return 0
-
 
 REPAIR_SYSTEM = (
     "You are a careful Chinese-to-Khmer subtitle translation reviewer. For each line, "
@@ -619,7 +626,6 @@ def _record_failed_attempt(
         needs_human=attempts >= REPAIR_FAIL_LIMIT,
     )
 
-
 async def auto_repair_loop(
     project: dict,
     report: Reporter,
@@ -766,7 +772,16 @@ async def _llm_check(
 async def run(project: dict, report: Reporter, *, auto_repair: bool = True) -> None:
     pid = project["id"]
     segments = get_segments(pid)
-    clear_flags(pid)
+    # Clear ONLY the deterministic translation flag kinds refresh_basic_flags
+    # owns (DETERMINISTIC_FLAG_KINDS), per segment via
+    # clear_segment_flags_by_kind. The old clear_flags(pid) deleted every
+    # flag for the project, including tts_failed / too_long written by the
+    # TTS stage and LLM "meaning" verdicts — a verify re-run then silently
+    # lost the voice-failure record. Non-dialogue segments are re-checked
+    # by the deterministic pass below only as spoken lines, so their flags
+    # are untouched here too.
+    for seg in segments:
+        clear_segment_flags_by_kind(seg["id"], DETERMINISTIC_FLAG_KINDS)
     await report(10)
 
     prepared = _prepare_glossary(get_glossary(pid))

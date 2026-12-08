@@ -12,8 +12,10 @@ export interface ToastOptions {
   persist?: boolean;
 }
 
-interface Toast {
+export interface Toast {
   id: number;
+  /** Epoch ms when the toast fired (Phase 8) — the notification log shows it. */
+  at: number;
   kind: ToastKind;
   title?: string;
   message: string;
@@ -24,6 +26,9 @@ interface Toast {
 interface ToastContextValue {
   toast: (kind: ToastKind, message: string, title?: string, options?: ToastOptions) => void;
   dismiss: (id: number) => void;
+  /** Append-only log of every toast (newest last), for the editor status-bar bell. */
+  log: Toast[];
+  clearLog: () => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -42,7 +47,10 @@ const TONES = {
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [log, setLog] = useState<Toast[]>([]);
   const counter = useRef(0);
+
+  const clearLog = useCallback(() => setLog([]), []);
 
   const dismiss = useCallback((id: number) => {
     setToasts((current) => current.filter((item) => item.id !== id));
@@ -53,6 +61,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       const id = ++counter.current;
       const item: Toast = {
         id,
+        at: Date.now(),
         kind,
         message,
         title,
@@ -60,6 +69,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         details: options?.details,
       };
       setToasts((current) => [...current.slice(-3), item]);
+      setLog((current) => [...current.slice(-49), item]);
       // Only success auto-dismisses; errors and setup notices stay until dismissed.
       if (kind === "success" && !options?.persist) {
         window.setTimeout(() => dismiss(id), 4800);
@@ -73,12 +83,12 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     if (navigator.clipboard) navigator.clipboard.writeText(text);
   };
 
-  const value = useMemo(() => ({ toast, dismiss }), [toast, dismiss]);
+  const value = useMemo(() => ({ toast, dismiss, log, clearLog }), [toast, dismiss, log, clearLog]);
 
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="pointer-events-none fixed bottom-5 right-5 z-[10000] flex w-[min(92vw,400px)] flex-col gap-2.5">
+      <div className="pointer-events-none fixed right-5 top-[76px] z-[10000] flex w-[min(92vw,400px)] flex-col gap-2.5">
         {toasts.map((item) => {
           const Icon = ICONS[item.kind];
           return (

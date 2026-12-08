@@ -23,6 +23,10 @@ export function VideoStage({
   mutedDub,
   mutedBackground,
   showCaptions = true,
+  playbackRate = 1,
+  dubVolume,
+  backgroundVolume,
+  hideHeader = false,
 }: {
   videoUrl: string | null | undefined;
   backgroundAudioUrl: string | null | undefined;
@@ -34,7 +38,7 @@ export function VideoStage({
   onSelect: (id: number) => void;
   design: EditorDesign;
   onDesignChange: (patch: Partial<EditorDesign>) => void;
-  /** Throttled video-time callback (only fires when time moved > 0.25s). */
+  /** Throttled video-time callback (only fires when time moved > 0.1s). */
   onTimeUpdate?: (time: number) => void;
   /** Page-level playback requests (Space play/pause, M mute dub). */
   playbackCommand?: { action: "toggle-play" | "toggle-dub"; nonce: number } | null;
@@ -46,6 +50,21 @@ export function VideoStage({
   mutedBackground?: boolean;
   /** Hide the Khmer caption overlay (captions track mute). Defaults to true. */
   showCaptions?: boolean;
+  /** Page-level playback rate (Phase 4, from the transport bar). 1 = normal
+   *  speed. Applied to the video element; the background track already
+   *  copies `video.playbackRate`, and each dub clip's fit-rate is
+   *  multiplied by it, so video + background + dub stay in sync. */
+  playbackRate?: number;
+  /** Page-level volumes (Phase 4, lifted from the stage's internal state
+   *  so the transport bar owns them). When provided, the stage's own
+   *  volume sliders are hidden — the transport bar is the ONE volume
+   *  control. Uncontrolled use keeps the internal sliders. */
+  dubVolume?: number;
+  backgroundVolume?: number;
+  /** Hide the stage's own preview header (frame ratio / fit / zoom).
+   *  The editor page renders EditorPreviewHeader above the stage
+   *  instead (Phase 4) — one primary place for preview framing. */
+  hideHeader?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -66,12 +85,19 @@ export function VideoStage({
   const lastReportedTime = useRef(0);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [dub, setDub] = useState(true);
-  const [dubVolume, setDubVolume] = useState(1);
-  const [backgroundVolume, setBackgroundVolume] = useState(0.12);
-  const dubVolumeRef = useRef(dubVolume);
-  dubVolumeRef.current = dubVolume;
-  const backgroundVolumeRef = useRef(backgroundVolume);
-  backgroundVolumeRef.current = backgroundVolume;
+  const [dubVolumeState, setDubVolumeState] = useState(1);
+  const [backgroundVolumeState, setBackgroundVolumeState] = useState(0.12);
+  // Phase 4: the page owns speed + volumes (transport bar, persisted in the
+  // shell store). The stage keeps its internal sliders only as a fallback
+  // for uncontrolled use; the editor page always passes controlled values.
+  const dubVolumeValue = dubVolume ?? dubVolumeState;
+  const backgroundVolumeValue = backgroundVolume ?? backgroundVolumeState;
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+  const dubVolumeRef = useRef(dubVolumeValue);
+  dubVolumeRef.current = dubVolumeValue;
+  const backgroundVolumeRef = useRef(backgroundVolumeValue);
+  backgroundVolumeRef.current = backgroundVolumeValue;
   const mutedBackgroundRef = useRef(mutedBackground);
   mutedBackgroundRef.current = mutedBackground;
   const [failed, setFailed] = useState(false);
@@ -91,6 +117,17 @@ export function VideoStage({
     ? sourceRatio
     : frameNumbers[0] / (frameNumbers[1] || 1);
   const frameMaxWidth = Math.round(520 * frameRatio);
+
+  // F9: badge state for the status chip in the bottom bar, so a missing
+  // badge always explains itself instead of silently not rendering.
+  const creatorHasLogo = design.creatorMode !== "text" && Boolean(design.logoData);
+  const creatorHasCredit = design.creatorMode !== "logo" && Boolean(design.credit.trim());
+  const creatorBadgeState = !design.showLogo
+    ? "ស្លាកក្រេឌីត៖ បិទ (showLogo បិទ)"
+    : !creatorHasLogo && !creatorHasCredit
+      ? "ស្លាកក្រេឌីត៖ មិនទាន់មាន Logo/អត្ថបទ"
+      : "ស្លាកក្រេឌីត៖ កំពុងបង្ហាញ";
+  const creatorBadgeVisible = design.showLogo && (creatorHasLogo || creatorHasCredit);
 
   const pauseSpeech = () => {
     playingAudio.current.forEach((audio) => audio.pause());
@@ -144,6 +181,15 @@ export function VideoStage({
       video.pause();
     }
   }, [playbackCommand]);
+
+  // Page-level playback rate (Phase 4): keep the video element on the
+  // transport bar's rate. The background track copies video.playbackRate
+  // in the sync loop, and each dub clip multiplies its fit-rate by this
+  // rate there, so video + background + dub stay in sync at any speed.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) video.playbackRate = playbackRate;
+  }, [playbackRate]);
 
   // Clear cached dub clips + pause everything on unmount.
   useEffect(() => {
@@ -240,7 +286,11 @@ export function VideoStage({
       const slot = Math.max(0.2, current.end - current.start);
       const measured = Number(current.tts_duration) || 0;
       const duration = measured > 0 ? measured : slot;
-      const rate = Math.min(2, Math.max(1, duration / slot));
+      // Fit-rate: how fast this clip must play to fit its subtitle slot
+      // (1–2x). Multiplied by the page-level playback rate (Phase 4), so
+      // the Khmer dub stays in sync with the video at any chosen speed.
+      const fitRate = Math.min(2, Math.max(1, duration / slot));
+      const rate = Math.min(4, Math.max(0.25, fitRate * playbackRateRef.current));
       const target = Math.max(0, t - current.start) / rate;
       if (Math.abs(audio.playbackRate - rate) > 0.001) {
         audio.playbackRate = rate;
@@ -353,6 +403,7 @@ export function VideoStage({
 
   return (
     <div className="panel overflow-hidden">
+      {!hideHeader && (
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/[0.06] bg-black/20 px-3 py-3 sm:px-4">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5" role="group" aria-label="Video frame ratio">
@@ -436,6 +487,7 @@ export function VideoStage({
           </button>
         </div>
       </div>
+      )}
       <div className="bg-[#050909] px-2 py-3 sm:px-5 sm:py-5">
         <div
           className="relative mx-auto overflow-hidden bg-black shadow-[0_16px_50px_rgba(0,0,0,0.42)] ring-1 ring-white/[0.08]"
@@ -452,8 +504,12 @@ export function VideoStage({
             onTimeUpdate={(event) => {
               const t = event.currentTarget.currentTime;
               setVideoTime(t);
-              // Throttled lift: only report when time moved > 0.25s.
-              if (Math.abs(t - lastReportedTime.current) > 0.25) {
+              // F12: throttled lift, lowered from 0.25s to 0.1s so the
+              // playhead (timeline + caption timing) tracks the video
+              // more closely. The rAF sync loop above already runs every
+              // frame for dub audio; the 0.1s lift is enough for the
+              // playhead without re-rendering on every frame.
+              if (Math.abs(t - lastReportedTime.current) > 0.1) {
                 lastReportedTime.current = t;
                 onTimeUpdateRef.current?.(t);
               }
@@ -502,23 +558,25 @@ export function VideoStage({
           <VolumeX size={13} />
           សំឡេងដើមបិទ{backgroundAudioUrl ? " · រក្សាតន្ត្រី/បរិយាកាស" : ""}
         </span>
-        <label className="flex items-center gap-1.5 text-xs text-white/60">
-          <Volume2 size={13} />
-          <span className="font-khmer">សំឡេងខ្មែរ</span>
-          <input
-            aria-label="Dub volume"
-            type="range"
-            min="0"
-            max="100"
-            step="5"
-            value={Math.round(dubVolume * 100)}
-            disabled={!dub || mutedDub}
-            onChange={(event) => setDubVolume(Number(event.target.value) / 100)}
-            className="h-1.5 w-20 accent-emerald-300 disabled:opacity-30"
-          />
-          <span className="w-8 text-right tabular-nums">{Math.round(dubVolume * 100)}%</span>
-        </label>
-        {backgroundAudioUrl ? (
+        {dubVolume === undefined ? (
+          <label className="flex items-center gap-1.5 text-xs text-white/60">
+            <Volume2 size={13} />
+            <span className="font-khmer">សំឡេងខ្មែរ</span>
+            <input
+              aria-label="Dub volume"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={Math.round(dubVolumeValue * 100)}
+              disabled={!dub || mutedDub}
+              onChange={(event) => setDubVolumeState(Number(event.target.value) / 100)}
+              className="h-1.5 w-20 accent-emerald-300 disabled:opacity-30"
+            />
+            <span className="w-8 text-right tabular-nums">{Math.round(dubVolumeValue * 100)}%</span>
+          </label>
+        ) : null}
+        {backgroundAudioUrl && backgroundVolume === undefined ? (
           <label className="flex items-center gap-1.5 text-xs text-white/60">
             <span className="font-khmer">តន្ត្រីផ្ទៃខាងក្រោយ</span>
             <input
@@ -527,14 +585,25 @@ export function VideoStage({
               min="0"
               max="100"
               step="5"
-              value={Math.round(backgroundVolume * 100)}
+              value={Math.round(backgroundVolumeValue * 100)}
               disabled={mutedBackground}
-              onChange={(event) => setBackgroundVolume(Number(event.target.value) / 100)}
+              onChange={(event) => setBackgroundVolumeState(Number(event.target.value) / 100)}
               className="h-1.5 w-20 accent-emerald-300 disabled:opacity-30"
             />
-            <span className="w-8 text-right tabular-nums">{Math.round(backgroundVolume * 100)}%</span>
+            <span className="w-8 text-right tabular-nums">{Math.round(backgroundVolumeValue * 100)}%</span>
           </label>
         ) : null}
+        {/* F9: badge status chip — always states why the creator badge is
+            (or is not) visible, so a hidden badge is never a mystery. */}
+        <span
+          className={cn(
+            "chip text-[11px]",
+            creatorBadgeVisible ? "chip-jade" : "chip-gold"
+          )}
+          title={creatorBadgeState}
+        >
+          {creatorBadgeState}
+        </span>
         {selected ? (
           <button
             onClick={() => onSelect(selected.id)}
@@ -577,7 +646,11 @@ function CreatorMark({ design, onPosition, time, playing }: { design: EditorDesi
   const hasLogo = design.creatorMode !== "text" && Boolean(design.logoData);
   const hasCredit = design.creatorMode !== "logo" && Boolean(design.credit.trim());
   if (!design.showLogo || (!hasLogo && !hasCredit)) return null;
-  if (design.creatorTimingMode === "range" && (time < design.creatorStart || (design.creatorEnd !== null && time > design.creatorEnd))) return null;
+  // F7: no timing gate in PREVIEW — the "Custom range" window applies to
+  // export only (the export already sends creator_timing_mode/start/end),
+  // so the badge used to vanish whenever the playhead was outside the
+  // range, including at time 0 on load. The preview now always shows the
+  // badge while showLogo is on and logo/credit content exists.
   const animation = CREATOR_ANIMATIONS.find((item) => item.id === design.creatorAnimation);
   const duration = (animation?.period || 2.4) / design.creatorAnimationSpeed;
   const glowDuration = (animation?.glowPeriod || 1.5) / design.creatorAnimationSpeed;
@@ -619,6 +692,10 @@ function CreatorMark({ design, onPosition, time, playing }: { design: EditorDesi
     event.preventDefault();
     onPosition(clampCreatorPosition(design.creatorX + move.x, design.creatorY + move.y, design));
   };
+  // F28: "double" and "gradient" now render distinctly instead of both
+  // falling through to "solid". Gradient uses a border-image so the
+  // outline itself is a visible colour gradient.
+  const isGradientBorder = design.creatorBorderStyle === "gradient";
   return (
     <div className={cn(
       "credit-frame absolute z-20 flex -translate-x-1/2 -translate-y-1/2 cursor-grab touch-none items-center overflow-hidden rounded-xl bg-black/65 text-white shadow-lg backdrop-blur-sm active:cursor-grabbing",
@@ -634,7 +711,9 @@ function CreatorMark({ design, onPosition, time, playing }: { design: EditorDesi
       "--credit-border-color": design.creatorBorderColor,
       "--credit-speed-scale": design.creatorAnimationSpeed,
       color: design.creatorTextColor,
-      opacity: design.creatorOpacity / 100,
+      // F8: floor preview opacity at 30% — 0–20% made the badge
+      // invisible in the preview. Export keeps the real value.
+      opacity: Math.max(0.3, design.creatorOpacity / 100),
       left: `${position.creatorX}%`,
       top: `${position.creatorY}%`,
       width: `${design.creatorBadgeWidth}%`,
@@ -642,7 +721,9 @@ function CreatorMark({ design, onPosition, time, playing }: { design: EditorDesi
       paddingInline: `${design.creatorBadgeWidth * 0.03}%`,
       gap: `${design.creatorBadgeWidth * 0.025}%`,
       borderWidth: `${design.creatorBorderWidth}px`,
-      borderStyle: design.creatorBorderStyle === "dashed" ? "dashed" : "solid",
+      borderStyle: design.creatorBorderStyle === "dashed" ? "dashed" : design.creatorBorderStyle === "double" ? "double" : "solid",
+      borderImageSource: isGradientBorder ? "linear-gradient(90deg, #22d3ee, #a78bfa, #f472b6, #fbbf24, #22d3ee)" : undefined,
+      borderImageSlice: isGradientBorder ? 1 : undefined,
       animationDuration: `${duration}s, ${glowDuration}s`,
       animationDelay: `-${time}s, -${time}s`,
       animationDirection: design.creatorDirection === "ccw" ? "reverse, reverse" : "normal, normal",
