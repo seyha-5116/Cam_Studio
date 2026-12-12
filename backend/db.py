@@ -172,6 +172,23 @@ CREATE TABLE IF NOT EXISTS job_state (
     updated_at TEXT NOT NULL
 );
 
+-- Job router queue (Phase 1): persistent queue that survives backend
+-- restarts, unlike jobs.TASKS which is in-memory only. Status values:
+-- queued, running, paused, done, failed, cancelled.
+CREATE TABLE IF NOT EXISTS router_queue (
+    project_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'queued',
+    priority INTEGER NOT NULL DEFAULT 0,
+    device TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_router_queue_status ON router_queue(status, priority, created_at);
+
 -- P1/P2: one checkpoint row per translated batch. A batch is "done" only
 -- when its translations are persisted in segments; on resume, done
 -- batches are skipped without calling the provider again. source_hash
@@ -449,6 +466,7 @@ def delete_project(project_id: str) -> None:
         conn.execute("DELETE FROM translate_batches WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM segment_versions WHERE segment_id IN (SELECT id FROM segments WHERE project_id = ?)", (project_id,))
         conn.execute("DELETE FROM job_state WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM router_queue WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM flag_exemptions WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM repair_review WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
@@ -674,6 +692,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "fast_draft": False,
     "light_separation": False,
     "llm_batch_size": 40,
+    # Job router (Phase 1): how many movies run at once. 1 = one movie at
+    # a time (the default); clamped to 1..3 on save and on read.
+    "router_max_concurrent": 1,
     "temp_dir": os.getenv("KHMERDUB_TEMP_DIR") or str(Path(tempfile.gettempdir()) / "khmerdub"),
     "delete_after_download": True,
     "retention_hours": 24,
@@ -951,6 +972,121 @@ def clear_rate_limit_cooldowns() -> int:
             "WHERE retry_at IS NOT NULL OR cooldown_seconds > 0"
         )
         return cur.rowcount
+
+
+# --------------------------------------------------------------------------- #
+# Job router queue (Phase 1)
+# --------------------------------------------------------------------------- #
+def router_enqueue(
+    project_id: str, priority: int = 0, created_at: str | None = None
+) -> dict[str, Any]:
+    """Insert a project into the router queue, or return its existing row.
+
+    - No row: insert as 'queued'.
+    - Existing 'queued' row: keep its place, update priority.
+    - Existing 'paused' row: leave paused (explicit user Resume required).
+    - Existing terminal row (done/failed/cancelled): re-enqueue as 'queued'.
+    - Existing 'running' row: leave alone; recovery/dispatcher own it.
+    ``created_at`` lets startup recovery keep the project's own creation
+    time, so queue order matches project creation order (FIFO).
+    """
+    ts = created_at or now()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM router_queue WHERE project_id = ?", (project_id,)
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO router_queue (project_id, status, priority, created_at) "
+                "VALUES (?, 'queued', ?, ?)",
+                (project_id, int(priority), ts),
+            )
+        else:
+            status = row["status"]
+            if status == "queued":
+                conn.execute(
+                    "UPDATE router_queue SET priority = ? WHERE project_id = ?",
+                    (int(priority), project_id),
+                )
+            elif status in ("done", "failed", "cancelled"):
+                conn.execute(
+                    "UPDATE router_queue SET status = 'queued', priority = ?, created_at = ?, "
+                    "started_at = NULL, finished_at = NULL, error = NULL WHERE project_id = ?",
+                    (int(priority), ts, project_id),
+                )
+    return router_get_row(project_id)  # type: ignore[return-value]
+
+
+def router_get_row(project_id: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM router_queue WHERE project_id = ?", (project_id,)
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def router_get_queue() -> list[dict[str, Any]]:
+    """All queue rows in dispatch order: priority DESC, created_at ASC,
+    rowid ASC (insertion order breaks same-second created_at ties)."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM router_queue ORDER BY priority DESC, created_at ASC, rowid ASC"
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]  # type: ignore[misc]
+
+
+def router_update(project_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    keys = ", ".join(f"{k} = ?" for k in fields)
+    values = list(fields.values()) + [project_id]
+    with connect() as conn:
+        conn.execute(f"UPDATE router_queue SET {keys} WHERE project_id = ?", values)
+
+
+def router_count_running() -> int:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM router_queue WHERE status = 'running'"
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def router_next_queued() -> dict[str, Any] | None:
+    """Oldest queued row (priority DESC, created_at ASC, rowid ASC), or None."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM router_queue WHERE status = 'queued' "
+            "ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1"
+        ).fetchone()
+    return row_to_dict(row)
+
+
+def router_queue_position(project_id: str) -> int:
+    """1-based position among 'queued' rows, in dispatch order. 0 if not queued."""
+    position = 0
+    for row in router_get_queue():
+        if row.get("status") != "queued":
+            continue
+        position += 1
+        if row.get("project_id") == project_id:
+            return position
+    return 0
+
+
+def router_reset_stale_running() -> list[str]:
+    """Reset 'running' rows back to 'queued' (backend died/restarted
+    mid-job). Returns the project ids that were reset."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT project_id FROM router_queue WHERE status = 'running'"
+        ).fetchall()
+        ids = [r["project_id"] for r in rows]
+        conn.execute(
+            "UPDATE router_queue SET status = 'queued', started_at = NULL, "
+            "error = NULL WHERE status = 'running'"
+        )
+    return ids
 
 
 # --------------------------------------------------------------------------- #

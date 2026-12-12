@@ -1,23 +1,28 @@
-/* CamDub editor shell layout (Phase 2 of the editor UI rebuild).
+/* CamDub editor shell layout (Phase 2 of the editor UI rebuild,
+ * grid reworked in v3 steps 2–3).
  *
- * CSS grid with named areas. The shell lives INSIDE AppShell's <main>
- * (max-w-[1560px], sticky 64px topbar, pt-6/lg:pt-8, pb-24), so on lg+ it
- * takes `calc(100dvh - 64px - 2rem)` and reclaims main's pb-24 with a
- * negative bottom margin. Do NOT touch AppShell (out of scope).
+ * CSS grid with named areas. The editor is full-bleed: AppShell is
+ * bypassed on /editor routes (see components/AppShell.tsx), so the shell
+ * takes the whole viewport (100dvh) — no AppShell compensation, no
+ * negative margins, no max-width container.
  *
- * No page-level scrolling: only panels scroll.
+ * Columns: app rail (56px, 220px when pinned/hovered) + workspace.
+ * Rows: 48px top bar / workspace / 44px action bar / dock / 28px
+ * status bar. No page-level scrolling: only panels scroll.
  */
 
 .editor-shell {
   display: grid;
   grid-template-areas:
-    "topbar"
-    "workspace"
-    "actionbar"
-    "dock"
-    "statusbar";
-  grid-template-rows: 52px minmax(0, 1fr) 44px var(--editor-dock-height, 260px) 28px;
-  min-height: 100vh;
+    "rail topbar"
+    "rail workspace"
+    "rail actionbar"
+    "rail dock"
+    "rail statusbar";
+  grid-template-columns: var(--editor-rail-width, 56px) minmax(0, 1fr);
+  grid-template-rows: var(--editor-topbar-h, 48px) minmax(0, 1fr) var(--editor-actionbar-h, 44px) var(--editor-dock-height, 260px) var(--editor-statusbar-h, 28px);
+  height: 100dvh;
+  min-height: 0;
   overflow: hidden;
   background: var(--editor-ink);
   color: var(--editor-text);
@@ -25,16 +30,8 @@
   font-size: var(--editor-font-size-body);
 }
 
-@media (min-width: 1024px) {
-  .editor-shell {
-    height: calc(100dvh - 64px - 2rem);
-    min-height: 0;
-    margin-bottom: -6rem; /* reclaim AppShell main pb-24 */
-  }
-}
-
 .editor-shell-dock-collapsed {
-  grid-template-rows: 52px minmax(0, 1fr) 44px 40px 28px;
+  grid-template-rows: var(--editor-topbar-h, 48px) minmax(0, 1fr) var(--editor-actionbar-h, 44px) 40px var(--editor-statusbar-h, 28px);
 }
 
 /* ── Areas ─────────────────────────────────────────────────────────────── */
@@ -60,6 +57,15 @@
   min-height: 0;
 }
 
+/* Inspector open on a wide viewport: a third grid column (320px). Below
+   1500px the inspector is a right drawer over the workspace instead, so
+   the 4-column template only applies at >= 1500px. */
+@media (min-width: 1500px) {
+  .editor-area-workspace.editor-workspace-inspector-open {
+    grid-template-columns: var(--editor-left-width, 420px) 6px minmax(0, 1fr) var(--editor-inspector-width, 320px);
+  }
+}
+
 .editor-leftcol {
   display: flex;
   flex-direction: column;
@@ -80,10 +86,9 @@
 .editor-inspector {
   display: flex;
   flex-direction: column;
-  flex: 0 0 38%;
-  min-height: 200px;
+  min-height: 0;
   min-width: 0;
-  border-top: 1px solid var(--editor-border);
+  border-left: 1px solid var(--editor-border);
   background: var(--editor-panel);
 }
 
@@ -122,6 +127,61 @@
   background: rgba(0, 0, 0, 0.3);
   font-size: var(--editor-font-size-min);
   color: var(--editor-text-secondary);
+}
+
+/* ── Step 1 (v3): override the global green theme INSIDE the editor ────
+ * globals.css paints .btn-primary as a green gradient with glow,
+ * .btn-soft jade-tinted and .input:focus jade. Inside .editor-shell the
+ * buttons, chips and inputs use the editor tokens (flat teal, no
+ * gradient, no glow) so the editor chrome is blue-ink + teal. Other
+ * pages are untouched — every selector here is scoped under
+ * .editor-shell. */
+
+.editor-shell .btn-primary {
+  background: var(--editor-primary);
+  color: var(--editor-primary-ink);
+  box-shadow: none;
+}
+
+.editor-shell .btn-primary:hover:not(:disabled) {
+  background: var(--editor-primary);
+  box-shadow: none;
+  filter: brightness(1.06);
+  transform: none;
+}
+
+.editor-shell .btn-soft {
+  background: rgba(25, 227, 193, 0.1);
+  border-color: rgba(25, 227, 193, 0.28);
+  color: var(--editor-primary);
+}
+
+.editor-shell .btn-soft:hover:not(:disabled) {
+  background: rgba(25, 227, 193, 0.16);
+}
+
+.editor-shell .btn-ghost {
+  border-color: var(--editor-border);
+  color: var(--editor-text-secondary);
+}
+
+.editor-shell .btn-ghost:hover:not(:disabled) {
+  border-color: var(--editor-border);
+  color: var(--editor-text);
+}
+
+.editor-shell .chip {
+  border-color: var(--editor-border);
+  background: var(--editor-raised);
+  color: var(--editor-text-secondary);
+}
+
+.editor-shell .input:focus,
+.editor-shell .textarea:focus,
+.editor-shell .select:focus {
+  border-color: var(--editor-primary);
+  box-shadow: 0 0 0 3px rgba(25, 227, 193, 0.14);
+  background: var(--editor-raised);
 }
 
 /* ── Dock ──────────────────────────────────────────────────────────────── */
@@ -466,13 +526,13 @@
   right: -2px;
   display: grid;
   place-items: center;
-  min-width: 14px;
-  height: 14px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 3px;
   border-radius: 999px;
   background: var(--editor-danger);
   color: #fff;
-  font-size: 9px;
+  font-size: 12px;
   font-weight: 700;
 }
 
@@ -618,19 +678,18 @@
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
 
-/* 1024–1279px: the Inspector becomes a fixed right-side drawer over the
+/* Below 1500px: the Inspector becomes a fixed right-side drawer over the
    workspace (positioned against .editor-area-workspace, which is relative). */
-@media (max-width: 1279px) {
-  .editor-leftcol > .editor-inspector {
+@media (max-width: 1499px) {
+  .editor-inspector {
     position: absolute;
     right: 0;
     top: 0;
     bottom: 0;
     z-index: 30;
-    width: 340px;
+    width: var(--editor-inspector-width, 320px);
     flex: none;
     border-left: 1px solid var(--editor-border);
-    border-top: 0;
     box-shadow: var(--editor-shadow-menu);
   }
 }
@@ -642,7 +701,6 @@
     display: block;
     height: auto;
     min-height: 100vh;
-    margin-bottom: 0;
     overflow: visible;
   }
 
@@ -654,7 +712,7 @@
     display: none;
   }
 
-  .editor-leftcol > .editor-inspector {
+  .editor-inspector {
     position: static;
     width: auto;
     flex: none;
@@ -1380,9 +1438,8 @@
   .editor-shell {
     display: flex;
     flex-direction: column;
-    height: calc(100dvh - 64px - 2rem);
+    height: 100dvh;
     min-height: 0;
-    margin-bottom: -6rem;
     overflow: hidden;
   }
 
@@ -1414,22 +1471,18 @@
   /* One panel per tab — driven by data-mobile-tab on the shell root. */
   .editor-shell[data-mobile-tab="preview"] .editor-centercol,
   .editor-shell[data-mobile-tab="preview"] .editor-area-dock,
+  .editor-shell[data-mobile-tab="preview"] .editor-inspector,
   .editor-shell[data-mobile-tab="lines"] .editor-leftcol,
   .editor-shell[data-mobile-tab="lines"] .editor-area-dock,
+  .editor-shell[data-mobile-tab="lines"] .editor-inspector,
+  .editor-shell[data-mobile-tab="inspector"] .editor-leftcol,
   .editor-shell[data-mobile-tab="inspector"] .editor-centercol,
   .editor-shell[data-mobile-tab="inspector"] .editor-area-dock,
   .editor-shell[data-mobile-tab="timeline"] .editor-area-workspace {
     display: none;
   }
 
-  /* Preview tab hides the Inspector (it lives in the left column);
-     Inspector tab hides everything in the left column except it. */
-  .editor-shell[data-mobile-tab="preview"] .editor-leftcol > .editor-inspector,
-  .editor-shell[data-mobile-tab="inspector"] .editor-leftcol > :not(.editor-inspector) {
-    display: none;
-  }
-
-  .editor-shell[data-mobile-tab="inspector"] .editor-leftcol > .editor-inspector {
+  .editor-shell[data-mobile-tab="inspector"] .editor-inspector {
     position: static;
     flex: 1;
     width: auto;
@@ -1477,3 +1530,310 @@
   overflow: hidden;
 }
 
+
+/* ── Step 3 (v3): app rail + one top bar ──────────────────────────────── */
+
+/* The rail occupies the 56px grid column; the inner panel expands to
+   220px as an OVERLAY over the workspace on hover or when pinned, so
+   expanding never reflows the editor. */
+.editor-app-rail {
+  grid-area: rail;
+  position: relative;
+  z-index: 40;
+  width: var(--editor-rail-width, 56px);
+  min-height: 0;
+}
+
+.editor-app-rail-panel {
+  position: absolute;
+  inset: 0 auto 0 0;
+  display: flex;
+  flex-direction: column;
+  width: var(--editor-rail-width, 56px);
+  padding: 8px 12px;
+  background: var(--editor-panel);
+  border-right: 1px solid var(--editor-border);
+  overflow: hidden;
+  transition: width var(--editor-motion) var(--editor-ease);
+}
+
+.editor-app-rail-panel[data-expanded="true"] {
+  width: var(--editor-rail-width-expanded, 220px);
+  box-shadow: var(--editor-shadow-menu);
+}
+
+.editor-rail-mark {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  margin-bottom: 4px;
+  white-space: nowrap;
+}
+
+.editor-rail-mark-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: var(--editor-primary);
+  color: var(--editor-primary-ink);
+}
+
+.editor-rail-mark-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--editor-text);
+  opacity: 0;
+  transition: opacity var(--editor-motion) var(--editor-ease);
+}
+
+.editor-app-rail-panel[data-expanded="true"] .editor-rail-mark-name {
+  opacity: 1;
+}
+
+.editor-rail-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 40px;
+  padding: 0 6px;
+  border-radius: var(--editor-radius-control);
+  color: var(--editor-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.editor-rail-item:hover {
+  background: var(--editor-raised);
+  color: var(--editor-text);
+}
+
+.editor-rail-item[data-active="true"] {
+  color: var(--editor-primary);
+  background: rgba(25, 227, 193, 0.08);
+}
+
+.editor-rail-item svg {
+  flex-shrink: 0;
+}
+
+.editor-rail-label {
+  opacity: 0;
+  transition: opacity var(--editor-motion) var(--editor-ease);
+}
+
+.editor-app-rail-panel[data-expanded="true"] .editor-rail-label {
+  opacity: 1;
+}
+
+.editor-rail-spacer {
+  flex: 1;
+}
+
+.editor-rail-dot-wrap {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  flex-shrink: 0;
+}
+
+.editor-rail-engine-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--editor-text-muted);
+}
+
+.editor-rail-engine-dot[data-status="online"] {
+  background: var(--editor-success);
+}
+
+.editor-rail-engine-dot[data-status="warning"] {
+  background: var(--editor-amber);
+}
+
+.editor-rail-engine-dot[data-status="offline"] {
+  background: var(--editor-danger);
+}
+
+/* Engine popover rows */
+.editor-engine-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: var(--editor-text-secondary);
+}
+
+.editor-engine-row-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--editor-text);
+}
+
+.editor-engine-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--editor-text-muted);
+}
+
+.editor-engine-dot[data-status="online"] {
+  background: var(--editor-success);
+}
+
+.editor-engine-dot[data-status="offline"] {
+  background: var(--editor-danger);
+}
+
+.editor-engine-state {
+  font-size: 12px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-engine-note {
+  margin: 6px 8px 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--editor-border);
+  border-radius: var(--editor-radius-control);
+  background: var(--editor-raised);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--editor-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.editor-engine-note code {
+  display: block;
+  margin-top: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  color: var(--editor-text);
+  overflow-wrap: anywhere;
+}
+
+.editor-engine-actions {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+}
+
+/* ── One top bar (48px): left breadcrumb, centre pipeline, right AI /
+   bell / avatar / Export ─────────────────────────────────────────────── */
+
+.editor-topbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editor-topbar-group-center {
+  flex: 1;
+  justify-content: center;
+}
+
+.editor-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 13px;
+  color: var(--editor-text-secondary);
+  white-space: nowrap;
+}
+
+.editor-crumb:hover {
+  color: var(--editor-text);
+}
+
+.editor-crumb-project {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--editor-text);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--editor-text-muted);
+  white-space: nowrap;
+}
+
+.editor-avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: rgba(25, 227, 193, 0.12);
+  border: 1px solid rgba(25, 227, 193, 0.35);
+  color: var(--editor-primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+/* ── Status bar: background job + cancel (middle) ─────────────────────── */
+
+.editor-status-job {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editor-status-job-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1px solid var(--editor-border);
+  background: transparent;
+  color: var(--editor-text-secondary);
+  cursor: pointer;
+}
+
+.editor-status-job-cancel:hover {
+  color: var(--editor-danger);
+  border-color: var(--editor-danger);
+}
+
+@media (max-width: 1023px) {
+  /* Mobile tabs replace the rail. */
+  .editor-app-rail {
+    display: none;
+  }
+}
+
+/* The notification log opens DOWN from the top-bar bell (it opened up
+   from the status bar before v3 step 3). */
+.editor-area-topbar .editor-notif-log {
+  top: 40px;
+  bottom: auto;
+}
+
+.editor-area-topbar .editor-bell-btn {
+  width: 32px;
+  height: 32px;
+}

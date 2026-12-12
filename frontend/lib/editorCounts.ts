@@ -25,7 +25,12 @@ import type { Segment } from "./types";
 
 export interface EditorCounts {
   total: number;
+  /** Dialogue lines only (non_dialogue excluded) — the voice denominator. */
+  dialogueTotal: number;
+  dialogueReady: number;
+  nonDialogue: number;
   ready: number;
+  /** Dialogue lines without a usable voice file (dialogueTotal - ready). */
   missing: number;
   failed: number;
   flagged: number;
@@ -43,11 +48,15 @@ export function selectEditorCounts(
   flaggedIds: ReadonlySet<number>,
 ): EditorCounts {
   let ready = 0;
+  let dialogueTotal = 0;
   let failed = 0;
   let locked = 0;
   let refined = 0;
   for (const segment of segments) {
-    if (segment.tts_status === "ready") ready += 1;
+    if (!segment.non_dialogue) dialogueTotal += 1;
+    // v3.0: "ready" requires a real voice file (audio_url), not just the
+    // DB flag — deleted TTS files must not count as ready anywhere.
+    if (!segment.non_dialogue && segment.tts_status === "ready" && segment.audio_url) ready += 1;
     if (TTS_FAILED.has(segment.tts_status)) failed += 1;
     if (segment.locked) locked += 1;
     if (segment.refined) refined += 1;
@@ -64,8 +73,11 @@ export function selectEditorCounts(
   }
   return {
     total,
+    dialogueTotal,
+    dialogueReady: ready,
+    nonDialogue: total - dialogueTotal,
     ready,
-    missing: total - ready,
+    missing: dialogueTotal - ready,
     failed,
     flagged,
     needsRetry,
@@ -76,12 +88,15 @@ export function selectEditorCounts(
 
 /** Khmer-first definition text per count, for tooltips. English in brackets. */
 export const EDITOR_COUNT_DEFS: Record<EditorCountKey, string> = {
+  dialogueTotal: "ប្រយោគសន្ទនាសរុប (Dialogue lines)",
+  dialogueReady: "ប្រយោគសន្ទនាដែលមានសំឡេង (Dialogue lines with voice)",
+  nonDialogue: "ប្រយោគមិនមែនសន្ទនា (Non-dialogue lines)",
   total:
     "ចំនួនប្រយោគទាំងអស់ (Total lines — segments.length)",
   ready:
-    "ប្រយោគដែលមានសំឡេងរួចរាល់ (Lines with voice ready — tts_status = ready)",
+    "ប្រយោគសន្ទនាដែលមានឯកសារសំឡេងពិតប្រាកដ (Dialogue lines with a real voice file)",
   missing:
-    "ប្រយោគដែលមិនទាន់មានសំឡេង (Lines with no voice yet — total − ready)",
+    "ប្រយោគសន្ទនាដែលខ្វះឯកសារសំឡេង (Dialogue lines missing a voice file)",
   failed:
     "ប្រយោគដែលបង្កើតសំឡេងបរាជ័យ (Lines whose voice generation failed)",
   flagged:

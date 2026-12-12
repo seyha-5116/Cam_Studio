@@ -60,6 +60,10 @@ function usePageLabel(pathname: string) {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() || "/";
+  // v3 step 3: the editor route is full-bleed — it has its own app rail
+  // + top bar (EditorAppRail + the page header), so the global sidebar
+  // and topbar are bypassed there. Every other page keeps this shell.
+  const isEditorRoute = pathname.includes("/editor");
   const [open, setOpen] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [offline, setOffline] = useState(false);
@@ -85,6 +89,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [pathname]);
 
   useEffect(() => {
+    // The editor rail polls health itself — do not double-poll there.
+    if (isEditorRoute) return;
     let alive = true;
     const refreshHealth = async () => {
       try {
@@ -103,7 +109,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [isEditorRoute]);
 
   const recheck = async () => {
     setChecking(true);
@@ -125,11 +131,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [setupOpen]);
 
   useEffect(() => {
+    if (isEditorRoute) return;
     document.body.style.overflow = open ? "hidden" : "";
     return () => {
       document.body.style.overflow = "";
     };
-  }, [open]);
+  }, [open, isEditorRoute]);
+
+  // Editor route: bare children (full-bleed editor shell). This return
+  // sits AFTER every hook above — hooks must never run conditionally.
+  if (isEditorRoute) return <>{children}</>;
 
   const loadingHealth = !health && !offline;
 
@@ -251,7 +262,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {SetupCard}
         </div>
         <div className="mt-3 flex items-center justify-between px-1 text-[10px] text-white/25">
-          <span>CamDub Studio v1.0</span>
+          <span>CamDub Studio v3.0</span>
           <span>ស្ទូឌីយោក្នុងម៉ាស៊ីន</span>
         </div>
       </aside>

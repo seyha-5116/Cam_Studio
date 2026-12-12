@@ -215,6 +215,7 @@ export default function HomePage() {
       }
     }
     setCreating(true);
+    let createdProjectId: string | null = null;
     try {
       const form = new FormData();
       form.append("source_type", mode);
@@ -226,6 +227,7 @@ export default function HomePage() {
       if (mode === "url") form.append("url", url.trim());
       form.append("rights_confirmed", rights ? "true" : "false");
       const payload = await api.createProject(form);
+      createdProjectId = payload.project.id;
       const started = await api.startProject(payload.project.id, testSeconds || undefined, speedPreset);
       if (started.llm_pending) {
         const providerUnavailable = /network|unreachable/i.test(started.llm_blocker?.detail || "");
@@ -259,10 +261,19 @@ export default function HomePage() {
         .join("\n");
       toast(
         "error",
-        error instanceof Error ? error.message : "មិនអាចបង្កើតគម្រោងបានទេ",
+        createdProjectId
+          ? `បានបង្កើតគម្រោងហើយ ប៉ុន្តែចាប់ផ្តើមមិនបាន៖ ${error instanceof Error ? error.message : "មិនស្គាល់ហេតុផល"}`
+          : error instanceof Error
+            ? error.message
+            : "មិនអាចបង្កើតគម្រោងបានទេ",
         "មានបញ្ហាក្នុងការចាប់ផ្តើម",
         {
-          action: { label: "បើកការកំណត់", onClick: () => router.push("/settings?setup=1") },
+          action: createdProjectId
+            ? {
+                label: "បើកគម្រោង ហើយព្យាយាមម្តងទៀត (Retry)",
+                onClick: () => router.push(`/projects/${createdProjectId}/processing`),
+              }
+            : { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void createProject() },
           details: detailText || undefined,
         }
       );

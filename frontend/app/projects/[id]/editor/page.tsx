@@ -9,9 +9,10 @@ import {
   Captions,
   Check,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
-  CircleHelp,
   Download,
+  Expand,
   FolderInput,
   FolderOpen,
   Image,
@@ -44,29 +45,41 @@ import { SegmentList } from "@/components/editor/SegmentList";
 import { Inspector } from "@/components/editor/Inspector";
 import { Timeline } from "@/components/editor/Timeline";
 import { VideoStage } from "@/components/editor/VideoStage";
-import { Logo } from "@/components/Logo";
 import { CaptionBranding } from "@/components/editor/CaptionBranding";
 import { useToast } from "@/components/ToastProvider";
 import {
+  EditorAiMenu,
   EditorFileMenu,
   EditorPipelinePopover,
 } from "@/components/editor/EditorTopBar";
 import { api } from "@/lib/api";
 import { useEditorStore } from "@/stores/useEditorStore";
 import { FALLBACK_META } from "@/lib/meta";
-import type { GlossaryEntry, Segment } from "@/lib/types";
+import type { CopyrightCheck, GlossaryEntry, Health, Segment, Settings as SettingsType } from "@/lib/types";
 import { cn, formatTime } from "@/lib/utils";
 import { DEFAULT_EDITOR_DESIGN, readEditorDesign, saveEditorDesign, type EditorDesign } from "@/lib/editorDesign";
 import { EDITOR_COUNT_OVERLAP_NOTE, selectEditorCounts } from "@/lib/editorCounts";
-import {
-  EditorActionBar,
-  EditorSplitter,
-  EditorStatusBar,
-  EditorToolsRail,
-  EditorTransportBar,
-  PanelHeader,
-} from "@/components/editor/EditorShell";
+import { EDITOR_GEOMETRY } from "@/lib/editorTokens";
+import { t } from "@/lib/i18n";
+import { NotificationBell } from "@/components/editor/EditorShell";
 import { EditorPreviewHeader } from "@/components/editor/EditorPreviewHeader";
+import {
+  ReferenceExportPanel,
+  ReferenceLeftTabs,
+  ReferenceMonitor,
+  ReferenceSidebar,
+  ReferenceTimelineToolbar,
+  ReferenceTopBar,
+  type ReferenceExportState,
+  type ReferenceLeftTab,
+  type ReferenceSidebarAction,
+} from "@/components/editor/ReferenceLayout";
+import {
+  selectPipelineSnapshot,
+  type ReferenceStageKey,
+  type ReferenceWorker,
+} from "@/lib/editorPipeline";
+import { usePipelineStore } from "@/stores/usePipelineStore";
 import {
   EditorBulkBar,
   EditorLinesToolbar,
@@ -75,28 +88,17 @@ import {
   TimelineOverview,
   type TimelineView,
 } from "@/components/editor/TimelineOverview";
-import { EditorMobileTabs } from "@/components/editor/EditorPhase8";
 import {
   useEditorShellStore,
   type EditorMobileTab,
 } from "@/stores/useEditorShellStore";
 
-// Shark-structure layout rebuild (layout ONLY — every handler, state,
-// modal and prop below is unchanged from the premium page.tsx this is
-// based on). What changed is the arrangement:
-//   Top bar: logo + File / Import Folder + project title + play controls
-//     + settings/help + EXPORT.
-//   Second bar: read-only provider chips (STT faster-whisper, TS Gemini,
-//     source language, dub Khmer) + Verify / Refine All.
-//   Main row: preview column (VideoStage as-is + real icon rail) +
-//     subtitle table (SegmentList) + Inspector as a toggleable drawer.
-//   Bottom row: TOOLS panel (real actions only) + voice action bar +
-//     Timeline unchanged.
-// Deliberately NOT copied from Shark (see CHANGES.md): episode selector
-// (no episode model exists), KM/EN toggle (AppShell has none), Add Line /
-// Delete / Split (no such API in api.ts), TRANSCRIBE button (CamDub has
-// no transcribe-from-editor action), Audio Boost / Remove Vocals /
-// Music Bed / Cut Parts (CamDub does not have them).
+// Reference-layout rebuild (Video Dubber structure, CamDub design system):
+// icon sidebar + top bar with stage selection, pipeline monitor / lines
+// tabs on the left, centre preview with one transport, export options /
+// Inspector / captions tabs on the right, full-width V/A/S/A2/FX timeline.
+// Every handler, modal and API below is the existing CamDub editor logic;
+// only the arrangement and the pipeline/export panels are new.
 
 // Source-language code (project.language) -> Khmer label. Unknown codes
 // fall back to the raw code so nothing is ever invented.
@@ -115,6 +117,18 @@ const SOURCE_LANG_LABELS: Record<string, string> = {
 // "pending" (default), "synthesizing", "ready", "error". Inspector also
 // treats "failed" as a failure. Only "ready" counts as ready.
 
+
+function formatReferenceTime(seconds: number, withHours: boolean): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const millis = Math.floor((safe - Math.floor(safe)) * 1000);
+  const mm = String(withHours ? minutes : Math.floor(safe / 60)).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  const ms = String(millis).padStart(3, "0");
+  return withHours ? `${String(hours).padStart(2, "0")}:${mm}:${ss}.${ms}` : `${mm}:${ss}.${ms}`;
+}
 
 export default function EditorPage() {
   const params = useParams<{ id: string }>();
@@ -205,6 +219,23 @@ export default function EditorPage() {
   const shellDockHeight = useEditorShellStore((state) => state.dockHeight);
   const shellDockCollapsed = useEditorShellStore((state) => state.dockCollapsed);
   const shellSetDockCollapsed = useEditorShellStore((state) => state.setDockCollapsed);
+  // Preview column sizing (v3): the store defaults to 32% of the viewport
+  // on first load; min 360px, max 42% of the viewport. The effective
+  // width is clamped to the CURRENT viewport so resizing smaller never
+  // leaves the preview over the max.
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === "undefined" ? 1920 : window.innerWidth,
+  );
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const previewMax = Math.max(
+    EDITOR_GEOMETRY.leftWidthMin,
+    Math.round(viewportWidth * 0.42),
+  );
+  const effectiveLeftWidth = Math.min(shellLeftWidth, previewMax);
   // Phase 8 — mobile tab (<1024px): which real panel the tab layout
   // shows. Persisted in the shell store, so the last tab is remembered.
   const mobileTab = useEditorShellStore((state) => state.mobileTab);
@@ -220,6 +251,47 @@ export default function EditorPage() {
   const [preparingExport, setPreparingExport] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [design, setDesign] = useState<EditorDesign>(DEFAULT_EDITOR_DESIGN);
+  // Reference-layout state: engine health/settings for the monitor, the
+  // four stage checkboxes, panel tabs and timeline toggles.
+  const [health, setHealth] = useState<Health | null>(null);
+  const [settings, setSettings] = useState<SettingsType | null>(null);
+  const [selectedStages, setSelectedStages] = useState<ReadonlySet<ReferenceStageKey>>(
+    () => new Set<ReferenceStageKey>(["transcribe", "translate", "tts", "export"]),
+  );
+  const [sidebarActive, setSidebarActive] = useState<ReferenceSidebarAction>("monitor");
+  const [leftTabRef, setLeftTabRef] = useState<ReferenceLeftTab>("all");
+  const [rightTab, setRightTab] = useState<"export" | "inspector" | "captions">("export");
+  const [followTimeline, setFollowTimeline] = useState(true);
+  const [snapTimeline, setSnapTimeline] = useState(true);
+  const [syncPreview, setSyncPreview] = useState(true);
+  const [startBusy, setStartBusy] = useState(false);
+  const [logBusy, setLogBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState("រួចរាល់");
+  const [exportLog, setExportLog] = useState<string[]>([]);
+  const [copyrightCheck, setCopyrightCheck] = useState<CopyrightCheck | null>(null);
+  const [copyrightAcknowledged, setCopyrightAcknowledged] = useState(false);
+  const [exportState, setExportState] = useState<ReferenceExportState>({
+    format: "mp4",
+    burn: true,
+    chinese: false,
+    includeSource: false,
+    quality: "original",
+    volume: 12,
+    cover: false,
+    coverMode: "blur",
+    autoFix: true,
+    exportAnyway: false,
+  });
+  const exportCancelRef = useRef(false);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const setPipelineSnapshot = usePipelineStore((state) => state.setSnapshot);
+  // Client-side text-edit history for Timeline Undo/Redo (no history API).
+  const textUndoRef = useRef<Array<{ id: number; text: string }>>([]);
+  const textRedoRef = useRef<Array<{ id: number; text: string }>>([]);
+  const lastTextEditRef = useRef<{ id: number; at: number } | null>(null);
+  const suppressHistoryRef = useRef(false);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const designRef = useRef(design);
   const designSaveTimer = useRef<number | null>(null);
   designRef.current = design;
@@ -272,18 +344,37 @@ export default function EditorPage() {
     load(id);
   }, [id, load]);
 
+  const refreshEngines = useCallback(async () => {
+    const [healthResult, settingsResult] = await Promise.allSettled([
+      api.health(),
+      api.settings(),
+    ]);
+    if (healthResult.status === "fulfilled") setHealth(healthResult.value);
+    if (settingsResult.status === "fulfilled") setSettings(settingsResult.value.settings);
+  }, []);
+
+  useEffect(() => {
+    void refreshEngines();
+    const timer = window.setInterval(() => void refreshEngines(), 15000);
+    return () => window.clearInterval(timer);
+  }, [refreshEngines]);
+
   useEffect(() => {
     setDesign(readEditorDesign(id));
   }, [id]);
 
   // Mirror the persisted shell sizes onto CSS variables so the grid (and the
-  // splitters during a drag) can read them.
+  // splitters during a drag) can read them. The preview width is the
+  // effective (viewport-clamped) one. `payload` is a dependency because
+  // the shell root only mounts after the project loads — without it this
+  // effect runs once against the loading skeleton (ref null) and the
+  // variables are never set, leaving the tokens.css fallbacks in charge.
   useEffect(() => {
     const el = shellRootRef.current;
     if (!el) return;
-    el.style.setProperty("--editor-left-width", `${shellLeftWidth}px`);
+    el.style.setProperty("--editor-left-width", `${effectiveLeftWidth}px`);
     el.style.setProperty("--editor-dock-height", `${shellDockHeight}px`);
-  }, [shellLeftWidth, shellDockHeight]);
+  }, [effectiveLeftWidth, shellDockHeight, payload]);
 
   const updateDesign = useCallback((patch: Partial<EditorDesign>) => {
     setDesign((current) => {
@@ -370,9 +461,12 @@ export default function EditorPage() {
 
   const selectAndSeek = useCallback((segmentId: number) => {
     select(segmentId);
+    // Explicit line selection (list, timeline, keyboard) opens the
+    // Inspector tab so row <-> preview <-> Inspector stay in sync.
+    setRightTab("inspector");
     const segment = segments.find((item) => item.id === segmentId);
-    if (segment) setSeek({ time: segment.start, nonce: Date.now() });
-  }, [select, segments]);
+    if (segment && syncPreview) setSeek({ time: segment.start, nonce: Date.now() });
+  }, [select, segments, syncPreview]);
   // Phase 9 — stable select-by-string-id callback for the Timeline (see
   // the note above; it must live here, after selectAndSeek).
   const handleSelectSegmentId = useCallback(
@@ -427,6 +521,29 @@ export default function EditorPage() {
     setSeek({ time: start, nonce: Date.now() });
   }, []);
 
+  const [relinking, setRelinking] = useState(false);
+  const handleRelinkSource = useCallback(
+    async (file: File) => {
+      if (relinking) return;
+      setRelinking(true);
+      try {
+        await api.relinkSource(id, file);
+        await load(id);
+        toast("success", "បានភ្ជាប់វីដេអូដើមមកវិញហើយ។", "ភ្ជាប់វីដេអូឡើងវិញ");
+      } catch (err) {
+        toast(
+          "error",
+          err instanceof Error ? err.message : "ភ្ជាប់វីដេអូឡើងវិញមិនបានសម្រេច",
+          "ភ្ជាប់វីដេអូឡើងវិញ",
+          { action: { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void handleRelinkSource(file) } },
+        );
+      } finally {
+        setRelinking(false);
+      }
+    },
+    [id, load, relinking, toast],
+  );
+
   const runVerify = async () => {
     setVerifying(true);
     try {
@@ -439,13 +556,36 @@ export default function EditorPage() {
         toast("info", `គ្របដណ្តប់ ${pct}% · សញ្ញា ${result.flags.length}`, "ត្រូវការពិនិត្យ");
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : "មិនអាចផ្ទៀងផ្ទាត់បានទេ");
+      toast(
+        "error",
+        err instanceof Error ? err.message : "មិនអាចផ្ទៀងផ្ទាត់បានទេ",
+        "ពិនិត្យ AI បរាជ័យ",
+        { action: { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void runVerify() } },
+      );
     } finally {
       setVerifying(false);
     }
   };
 
   const handleTextChange = useCallback((segmentId: number, text: string) => {
+    if (!suppressHistoryRef.current) {
+      const nowMs = Date.now();
+      const last = lastTextEditRef.current;
+      if (!last || last.id !== segmentId || nowMs - last.at > 1500) {
+        const current = useEditorStore
+          .getState()
+          .payload?.segments.find((segment) => segment.id === segmentId);
+        if (current && current.text_km_final !== text) {
+          textUndoRef.current = [
+            ...textUndoRef.current.slice(-99),
+            { id: segmentId, text: current.text_km_final },
+          ];
+          textRedoRef.current = [];
+          setHistoryVersion((value) => value + 1);
+        }
+      }
+      lastTextEditRef.current = { id: segmentId, at: nowMs };
+    }
     patchLocal(segmentId, {
       text_km_final: text,
       tts_path: null,
@@ -702,13 +842,24 @@ export default function EditorPage() {
   // total even when a line fails — a failure must never stall the count.
   // One summary toast at the end; a failure on one line is reported and
   // the rest still run.
+  // Cancel (v3 step 2): the status bar's cancel button flips this ref;
+  // the loop checks it between lines. The in-flight regenerateTts call
+  // is not aborted — it finishes, then the loop stops.
+  const bulkGenCancelRef = useRef(false);
+  const handleCancelBulkGen = useCallback(() => {
+    bulkGenCancelRef.current = true;
+  }, []);
   const handleBulkGenerateMissing = useCallback(async () => {
     if (bulkGenProgress !== null || regenId !== null) return;
+    // v3.0: missing = dialogue line without a real voice FILE (a "ready"
+    // DB flag with a deleted file must regenerate; non-dialogue never).
+    const isMissingVoice = (segment: Segment) =>
+      !segment.non_dialogue && !(segment.tts_status === "ready" && segment.audio_url);
     const targets = segments.filter(
-      (segment) => segment.tts_status !== "ready" && !segment.locked,
+      (segment) => isMissingVoice(segment) && !segment.locked,
     );
     const skippedLocked = segments.filter(
-      (segment) => segment.tts_status !== "ready" && segment.locked,
+      (segment) => isMissingVoice(segment) && segment.locked,
     ).length;
     if (targets.length === 0) {
       toast(
@@ -719,12 +870,14 @@ export default function EditorPage() {
       );
       return;
     }
+    bulkGenCancelRef.current = false;
     setBulkGenProgress({ done: 0, total: targets.length });
     let done = 0;
     let failed = 0;
     try {
       await flushPendingEdits();
       for (const segment of targets) {
+        if (bulkGenCancelRef.current) break;
         try {
           await useEditorStore.getState().regenerateTts(segment.id);
           done += 1;
@@ -735,7 +888,13 @@ export default function EditorPage() {
       }
       const skippedNote =
         skippedLocked > 0 ? ` · រំលង ${skippedLocked} ប្រយោគចាក់សោ` : "";
-      if (failed > 0) {
+      if (bulkGenCancelRef.current) {
+        toast(
+          "info",
+          `${t("editor", "bulkGenCancelled")} · ${done + failed}/${targets.length}${skippedNote}`,
+          "បង្កើតសំឡេងដែលខ្វះ",
+        );
+      } else if (failed > 0) {
         toast(
           "error",
           `បានបង្កើតសំឡេង ${done} ប្រយោគ · បរាជ័យ ${failed} ប្រយោគ${skippedNote}`,
@@ -784,6 +943,408 @@ export default function EditorPage() {
       setGlossarySaving(false);
     }
   };
+
+  // ── Reference-layout pipeline snapshot (one store, counts selector) ──
+  const pipelineSnapshot = useMemo(
+    () =>
+      selectPipelineSnapshot({
+        project,
+        jobState: payload?.job_state,
+        counts,
+        health,
+        settings,
+        bulkGenerating: bulkGenProgress !== null,
+        exporting,
+      }),
+    [project, payload?.job_state, counts, health, settings, bulkGenProgress, exporting],
+  );
+  useEffect(() => {
+    setPipelineSnapshot(pipelineSnapshot);
+  }, [pipelineSnapshot, setPipelineSnapshot]);
+
+  const appendExportLog = useCallback((line: string) => {
+    setExportLog((current) => [...current.slice(-39), line]);
+  }, []);
+
+  const runReferenceExport = async () => {
+    if (exporting) return;
+    setRightTab("export");
+    try {
+      if (designSaveTimer.current !== null) window.clearTimeout(designSaveTimer.current);
+      saveEditorDesign(id, designRef.current);
+      designSaveTimer.current = null;
+      await flushPendingEdits();
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : "មិនអាចរក្សាទុកមុននាំចេញបានទេ");
+      return;
+    }
+    // Fresh copyright check, same rule as the export page: high risk +
+    // video export needs explicit acknowledgement in the panel first.
+    try {
+      const check = await api.copyrightCheck(id);
+      setCopyrightCheck(check);
+      if (
+        check.risk_level === "high" &&
+        (exportState.format === "mp4" || exportState.includeSource) &&
+        !copyrightAcknowledged
+      ) {
+        setCopyrightAcknowledged(false);
+        setExportStatus("ត្រូវការការបញ្ជាក់ហានិភ័យរក្សាសិទ្ធិ");
+        appendExportLog("ហានិភ័យរក្សាសិទ្ធិខ្ពស់ — សូមធីកបញ្ជាក់ក្នុងផ្ទាំងនាំចេញ រួចចុចនាំចេញម្តងទៀត។");
+        toast("info", "សូមធីកបញ្ជាក់ថាអ្នកយល់ពីហានិភ័យរក្សាសិទ្ធិ មុនពេលនាំចេញវីដេអូនេះ។");
+        return;
+      }
+    } catch {
+      appendExportLog("មិនអាចពិនិត្យរក្សាសិទ្ធិបានទេ — បន្តនាំចេញតាមការត្រួតពិនិត្យរបស់ backend។");
+    }
+    const design = designRef.current;
+    let subtitleRegion: number[] | null = null;
+    if (exportState.cover && project?.subtitle_region) {
+      try {
+        const parsed = JSON.parse(project.subtitle_region) as unknown;
+        if (Array.isArray(parsed)) subtitleRegion = parsed.map(Number);
+      } catch {
+        subtitleRegion = null;
+      }
+    }
+    const options = {
+      format: exportState.format,
+      auto_fix: exportState.autoFix,
+      override_coverage: exportState.exportAnyway,
+      burn_subtitles: exportState.burn,
+      chinese_subtitles: exportState.chinese,
+      quality: exportState.quality,
+      original_volume: exportState.volume / 100,
+      include_source: exportState.includeSource,
+      subtitle_placement: design.captionPosition,
+      cover_original: exportState.cover && exportState.burn,
+      cover_mode: exportState.coverMode,
+      subtitle_region: subtitleRegion,
+      caption_font: design.captionFont,
+      caption_size: design.captionSize,
+      caption_color: design.captionColor,
+      logo_data: design.showLogo && design.creatorMode !== "text" ? design.logoData : "",
+      creator_credit: design.showLogo && design.creatorMode !== "logo" ? design.credit : "",
+      creator_position: design.creatorPosition,
+      creator_animation: design.creatorAnimation,
+      creator_background: design.creatorBackground,
+      creator_background_style: design.creatorBackgroundStyle,
+      creator_text_color: design.creatorTextColor,
+      creator_opacity: design.creatorOpacity,
+      creator_text_size: design.creatorTextSize,
+      creator_text_align: design.creatorTextAlign,
+      creator_font: design.creatorFont,
+      creator_letter_spacing: design.creatorLetterSpacing,
+      creator_outline: design.creatorOutline,
+      creator_outline_color: design.creatorOutlineColor,
+      creator_mode: design.creatorMode,
+      creator_logo_size: design.creatorLogoSize,
+      creator_logo_shape: design.creatorLogoShape,
+      creator_logo_position: design.creatorLogoPosition,
+      creator_badge_width: design.creatorBadgeWidth,
+      creator_badge_height: design.creatorBadgeHeight,
+      creator_x: design.creatorX,
+      creator_y: design.creatorY,
+      creator_border_enabled: design.creatorBorderEnabled,
+      creator_border_style: design.creatorBorderStyle,
+      creator_border_color: design.creatorBorderColor,
+      creator_border_width: design.creatorBorderWidth,
+      creator_animation_speed: design.creatorAnimationSpeed,
+      creator_direction: design.creatorDirection,
+      creator_tail_length: design.creatorTailLength,
+      creator_glow: design.creatorGlow,
+      creator_safe_zone: design.creatorSafeZone,
+      creator_timing_mode: design.creatorTimingMode,
+      creator_start: design.creatorStart,
+      creator_end: design.creatorEnd,
+      frame_ratio: design.frameRatio,
+      video_fit: design.videoFit,
+      video_zoom: design.videoZoom,
+    };
+    exportCancelRef.current = false;
+    setExporting(true);
+    setExportStatus("កំពុងរៀបចំការនាំចេញ…");
+    appendExportLog(`ចាប់ផ្តើមនាំចេញ ${exportState.format === "mp4" ? "MP4" : "Bundle"} · គុណភាព ${exportState.quality}`);
+    try {
+      const started = await api.startExport(id, options);
+      appendExportLog(`ការងារនាំចេញ ${started.job_id} បានចាប់ផ្តើម`);
+      const pollStartedAt = Date.now();
+      let failures = 0;
+      let lastPhase = "";
+      while (true) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        if (exportCancelRef.current) {
+          setExportStatus("បានបញ្ឈប់ការរង់ចាំ — ការងារ backend នៅតែបន្ត");
+          appendExportLog("បានបញ្ឈប់ការរង់ចាំ។ ការងារនាំចេញនៅ backend មិនត្រូវបានបោះបង់ទេ។");
+          return;
+        }
+        if (Date.now() - pollStartedAt > 30 * 60 * 1000) {
+          throw new Error("ការនាំចេញយូរពេក (លើស 30 នាទី)។ សូមពិនិត្យ backend រួចសាកម្តងទៀត។");
+        }
+        let job;
+        try {
+          job = await api.exportJob(id, started.job_id);
+        } catch (err) {
+          failures += 1;
+          if (failures >= 4) throw err;
+          continue;
+        }
+        failures = 0;
+        if (job.phase && job.phase !== lastPhase) {
+          lastPhase = job.phase;
+          setExportStatus(job.phase);
+          appendExportLog(job.phase);
+        }
+        if (job.status === "failed") throw new Error(job.error || "ការនាំចេញមិនបានសម្រេច");
+        if (job.status === "done") {
+          if (!job.result) throw new Error("ការនាំចេញបញ្ចប់ដោយគ្មានឯកសារលទ្ធផល");
+          const warning = (job.result as { warning?: string }).warning;
+          setExportStatus("នាំចេញរួចរាល់");
+          appendExportLog(warning || "នាំចេញរួចរាល់។ បើកលទ្ធផលពីប៊ូតុងខាងលើ ឬទំព័រនាំចេញ។");
+          toast("success", warning || "បានបង្កើតឯកសារនាំចេញ", "ជោគជ័យ");
+          await load(id);
+          return;
+        }
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "នាំចេញមិនបានសម្រេច";
+      setExportStatus(message);
+      appendExportLog(`កំហុស៖ ${message}`);
+      toast("error", message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleTtsThenExport = async () => {
+    if (counts.missing > 0) {
+      await handleBulkGenerateMissing();
+    }
+    await runReferenceExport();
+  };
+
+  const handleStartStages = async () => {
+    const stages = [...selectedStages];
+    if (!stages.length) {
+      toast("info", "សូមជ្រើសដំណាក់កាលយ៉ាងតិចមួយ");
+      return;
+    }
+    if (stages.length > 1 && stages.length < 4) {
+      toast(
+        "info",
+        "CamDub មិនអាចដំណើរការតែដំណាក់កាលមួយផ្នែកបានទេ។ សូមជ្រើសទាំង 4 ឬតែមួយដំណាក់កាល។",
+      );
+      return;
+    }
+    setStartBusy(true);
+    try {
+      if (stages.length === 4) {
+        if (project?.status === "processing") {
+          toast("info", "គម្រោងកំពុងដំណើរការរួចហើយ");
+        } else if (project?.status === "paused") {
+          await api.continueProject(id);
+          toast("success", "បានបន្តដំណើរការគម្រោង");
+          await load(id);
+        } else if (
+          project?.status === "queued" ||
+          project?.status === "failed" ||
+          project?.status === "cancelled"
+        ) {
+          await api.startProject(id, undefined, project.speed_preset || "balanced");
+          toast("success", "បានចាប់ផ្តើមគម្រោង");
+          await load(id);
+        } else if (counts.missing > 0) {
+          await handleBulkGenerateMissing();
+        } else {
+          setRightTab("export");
+          toast("info", "គម្រោងរួចរាល់ហើយ — ជ្រើសជម្រើសនាំចេញនៅខាងស្តាំ");
+        }
+      } else if (stages[0] === "transcribe") {
+        await api.retryStage(id, "stt");
+        toast("success", "បានស្នើដំណើរការស្តាប់សំឡេងឡើងវិញ");
+        await load(id);
+      } else if (stages[0] === "translate") {
+        await api.retryStage(id, "translate");
+        toast("success", "បានស្នើដំណើរការបកប្រែឡើងវិញ");
+        await load(id);
+      } else if (stages[0] === "tts") {
+        await handleBulkGenerateMissing();
+      } else {
+        await runReferenceExport();
+      }
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : "មិនអាចចាប់ផ្តើមបានទេ");
+    } finally {
+      setStartBusy(false);
+    }
+  };
+
+  const handleStop = async () => {
+    if (exporting) {
+      exportCancelRef.current = true;
+      return;
+    }
+    if (bulkGenProgress !== null) {
+      handleCancelBulkGen();
+      toast("info", "នឹងបញ្ឈប់ការបង្កើតសំឡេងបន្ទាប់ពីប្រយោគបច្ចុប្បន្ន");
+      return;
+    }
+    if (
+      project?.status === "processing" ||
+      project?.status === "paused" ||
+      project?.status === "queued"
+    ) {
+      try {
+        await api.cancelProject(id);
+        toast("info", "បានបញ្ឈប់គម្រោង");
+        await load(id);
+      } catch (err) {
+        toast("error", err instanceof Error ? err.message : "មិនអាចបញ្ឈប់បានទេ");
+      }
+    }
+  };
+
+  const handleOpenOutput = () => {
+    if (project?.export_path || project?.status === "exported") {
+      window.open(api.downloadUrl(id, "video"), "_blank", "noopener,noreferrer");
+    } else {
+      void openExport();
+    }
+  };
+
+  const downloadLogs = async () => {
+    setLogBusy(true);
+    try {
+      const blob = await api.downloadProjectLogs(id);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${id}-logs.txt`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      toast("error", err instanceof Error ? err.message : "មិនអាចទាញយក log បានទេ");
+    } finally {
+      setLogBusy(false);
+    }
+  };
+
+  const handleSidebar = (action: ReferenceSidebarAction) => {
+    setSidebarActive(action);
+    switch (action) {
+      case "media":
+        router.push("/projects");
+        break;
+      case "transcribe":
+      case "translate":
+        router.push(`/projects/${id}/processing`);
+        break;
+      case "prompt":
+        openGlossary();
+        break;
+      case "tts":
+        setLeftTabRef("tts");
+        break;
+      case "export":
+        void openExport();
+        break;
+      case "pool":
+      case "monitor":
+        setLeftTabRef("all");
+        break;
+      case "log":
+        void downloadLogs();
+        break;
+    }
+  };
+
+  const handleWorkerAction = (worker: ReferenceWorker) => {
+    if (worker.action === "settings") router.push("/settings");
+    else if (worker.action === "processing") router.push(`/projects/${id}/processing`);
+    else {
+      void load(id);
+      void refreshEngines();
+    }
+  };
+
+  const handleNextGap = useCallback(() => {
+    const candidates = segments
+      .filter(
+        (segment) =>
+          flaggedSegmentIds.has(segment.id) ||
+          (!segment.non_dialogue &&
+            segment.tts_status !== "ready" &&
+            !segment.audio_url),
+      )
+      .sort((a, b) => a.start - b.start);
+    if (!candidates.length) {
+      toast("success", "គ្មានប្រយោគដែលមានបញ្ហា ឬខ្វះសំឡេងទៀតទេ");
+      return;
+    }
+    const from = selected?.start ?? videoTimeRef.current;
+    const target = candidates.find((segment) => segment.start > from + 0.001) || candidates[0];
+    setLeftTabRef("lines");
+    selectAndSeek(target.id);
+  }, [segments, flaggedSegmentIds, selected, selectAndSeek, toast]);
+
+  const applyHistoryText = useCallback(
+    (segmentId: number, text: string) => {
+      suppressHistoryRef.current = true;
+      handleTextChange(segmentId, text);
+      suppressHistoryRef.current = false;
+      lastTextEditRef.current = null;
+    },
+    [handleTextChange],
+  );
+
+  const handleUndoText = useCallback(() => {
+    const entry = textUndoRef.current[textUndoRef.current.length - 1];
+    if (!entry) return;
+    textUndoRef.current = textUndoRef.current.slice(0, -1);
+    const current = useEditorStore
+      .getState()
+      .payload?.segments.find((segment) => segment.id === entry.id);
+    if (current) {
+      textRedoRef.current = [...textRedoRef.current, { id: entry.id, text: current.text_km_final }];
+    }
+    setHistoryVersion((value) => value + 1);
+    select(entry.id);
+    setRightTab("inspector");
+    applyHistoryText(entry.id, entry.text);
+  }, [applyHistoryText, select]);
+
+  const handleRedoText = useCallback(() => {
+    const entry = textRedoRef.current[textRedoRef.current.length - 1];
+    if (!entry) return;
+    textRedoRef.current = textRedoRef.current.slice(0, -1);
+    const current = useEditorStore
+      .getState()
+      .payload?.segments.find((segment) => segment.id === entry.id);
+    if (current) {
+      textUndoRef.current = [...textUndoRef.current, { id: entry.id, text: current.text_km_final }];
+    }
+    setHistoryVersion((value) => value + 1);
+    select(entry.id);
+    setRightTab("inspector");
+    applyHistoryText(entry.id, entry.text);
+  }, [applyHistoryText, select]);
+
+  const handleToggleIssues = useCallback(() => {
+    router.replace(issuesOnly ? `/projects/${id}/editor` : `/projects/${id}/editor?issues=1`);
+    setLeftTabRef("lines");
+  }, [issuesOnly, router, id]);
+
+  const handleRefreshProject = useCallback(() => {
+    void load(id);
+    void refreshEngines();
+  }, [load, refreshEngines, id]);
+
+  const handleExpandPreview = useCallback(() => {
+    const el = previewRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void el.requestFullscreen?.();
+  }, []);
 
   // Latest state for the keydown listener, so it subscribes once.
   const keyStateRef = useRef({ filteredSegments, selectedId, selected, selectAndSeek, handleRefine });
@@ -838,6 +1399,31 @@ export default function EditorPage() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Rules of Hooks: these two callbacks MUST live above the early
+  // returns below — hooks called after a conditional return change the
+  // hook count between renders and React crashes with "Rendered more
+  // hooks than during the previous render" when the project loads.
+  // Phase 8 — clear every line filter at once (the filtered-empty state
+  // in SegmentList calls this): search text, speaker filter and the
+  // ?issues=1 flag, so the full list comes back.
+  const handleClearFilters = useCallback(() => {
+    setQuery("");
+    setSpeakerFilter("all");
+    router.replace(`/projects/${id}/editor`);
+  }, [setQuery, setSpeakerFilter, router, id]);
+
+  // Phase 8 — mobile tab switch: the Inspector tab needs the Inspector
+  // open (it is a workspace column/drawer) and the Timeline tab needs the
+  // dock expanded, otherwise the tab would show an empty panel.
+  const handleMobileTabChange = useCallback(
+    (tab: EditorMobileTab) => {
+      setMobileTab(tab);
+      if (tab === "inspector") setInspectorOpen(true);
+      if (tab === "timeline") shellSetDockCollapsed(false);
+    },
+    [setMobileTab, shellSetDockCollapsed],
+  );
+
   if (loading && !payload) {
     return (
       <div className="page-enter">
@@ -870,442 +1456,503 @@ export default function EditorPage() {
     );
   }
 
-  // Phase 8 — clear every line filter at once (the filtered-empty state
-  // in SegmentList calls this): search text, speaker filter and the
-  // ?issues=1 flag, so the full list comes back.
-  const handleClearFilters = useCallback(() => {
-    setQuery("");
-    setSpeakerFilter("all");
-    router.replace(`/projects/${id}/editor`);
-  }, [setQuery, setSpeakerFilter, router, id]);
-
-  // Phase 8 — mobile tab switch: the Inspector tab needs the Inspector
-  // open (it lives in the left column) and the Timeline tab needs the
-  // dock expanded, otherwise the tab would show an empty panel.
-  const handleMobileTabChange = useCallback(
-    (tab: EditorMobileTab) => {
-      setMobileTab(tab);
-      if (tab === "inspector") setInspectorOpen(true);
-      if (tab === "timeline") shellSetDockCollapsed(false);
-    },
-    [setMobileTab, shellSetDockCollapsed],
-  );
-
   const justSaved = lastSavedAt && now - lastSavedAt < 5000;
+  const projectLabel = project?.story_title || project?.title || "Editor";
+  const withHours = duration >= 3600;
+  const timeLabel = `${formatReferenceTime(videoTime, withHours)} / ${formatReferenceTime(duration, withHours)}`;
+  const timelineStatus =
+    counts.missing > 0
+      ? `TTS មិនទាន់រួចរាល់ · ខ្វះសំឡេង ${counts.missing} ប្រយោគ · ${counts.flagged} ប្រយោគអាចខ្វះ/មានបញ្ហា (សញ្ញាលឿងលើបន្ទាត់ S) · រួចរាល់ ${counts.ready}/${counts.dialogueTotal}`
+      : counts.flagged > 0
+        ? `សំឡេងរួចរាល់ ${counts.ready}/${counts.dialogueTotal} · នៅសល់ ${counts.flagged} ប្រយោគត្រូវពិនិត្យ (សញ្ញាលឿងលើបន្ទាត់ S)`
+        : `រួចរាល់ ${counts.ready}/${counts.dialogueTotal} ប្រយោគ · គ្មានសញ្ញាព្រមាន`;
+  const stopDisabled =
+    !exporting &&
+    bulkGenProgress === null &&
+    project?.status !== "processing" &&
+    project?.status !== "paused" &&
+    project?.status !== "queued";
+  void historyVersion;
 
   return (
-    <div ref={shellRootRef} data-mobile-tab={mobileTab} className={cn("editor-shell page-enter", shellDockCollapsed && "editor-shell-dock-collapsed")}>
-      {/* ── Top bar (Shark row 1): logo · File menu (Phase 3) · project
-          title (read-only — no episode model exists) · Pipeline popover
-          (Phase 3) · autosave state · help · EXPORT ─────────── */}
-      <header className="editor-area-topbar">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="hidden shrink-0 items-center gap-2 sm:flex" title="CamDub Studio">
-            <Logo compact />
-            <span className="h-6 w-px bg-white/10" aria-hidden="true" />
-          </span>
-          <EditorFileMenu onSave={handleSaveNow} saveBusy={savingCount > 0} />
-          <span
-            className="chip min-w-0 max-w-[10rem] truncate sm:max-w-[14rem]"
-            title="CamDub មិនទាន់មានគំរូភាគ (episode) — បង្ហាញចំណងជើងគម្រោង"
-          >
-            {project?.story_title || project?.title || "Editor"}
-          </span>
-          <EditorPipelinePopover counts={counts} sourceLangLabel={sourceLangLabel} />
-          <span className="hidden shrink-0 items-center gap-1.5 text-xs text-white/60 lg:flex">
-            {savingCount > 0 ? (
-              <>
-                <Loader2 size={11} className="animate-spin text-cyan-300" />
-                កំពុងរក្សាទុក…
-              </>
-            ) : justSaved ? (
-              <>
-                <Check size={11} className="text-emerald-400" />
-                បានរក្សាទុកស្វ័យប្រវត្តិ
-              </>
-            ) : (
-              <>
-                <span className="dot text-emerald-400/70" />
-                រក្សាទុកស្វ័យប្រវត្តិ
-              </>
-            )}
-          </span>
-        </div>
-        <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
-          <Link
-            href="/settings"
-            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white"
-            aria-label="ជំនួយ"
-            title="ជំនួយ — CamDub មិនទាន់មានទំព័រជំនួយដាច់ដោយឡែកទេ ដូច្នេះប៊ូតុងនេះបើកទំព័រការកំណត់"
-          >
-            <CircleHelp size={14} />
-          </Link>
-          <span className="mx-1 h-5 w-px shrink-0 bg-white/10" aria-hidden="true" />
+    <div ref={shellRootRef} className="editor-shell ref-editor-root">
+      <ReferenceTopBar
+        projectTitle={projectLabel}
+        selectedStages={selectedStages}
+        onToggleStage={(stage) =>
+          setSelectedStages((current) => {
+            const next = new Set(current);
+            if (next.has(stage)) next.delete(stage);
+            else next.add(stage);
+            return next;
+          })
+        }
+        onOpenOutput={handleOpenOutput}
+        onPause={() =>
+          toast("info", "CamDub មិនមានប៊ូតុងផ្អាក Pipeline ទេ — ប្រើបញ្ឈប់ ឬ Continue លើទំព័រដំណើរការ")
+        }
+        pauseDisabled
+        pauseTitle="ផ្អាក (Pause) — CamDub មិនមាន API ផ្អាក Pipeline ទេ"
+        onStop={() => void handleStop()}
+        stopDisabled={stopDisabled}
+        onStart={() => void handleStartStages()}
+        startBusy={startBusy}
+        startDisabled={exporting}
+        leftExtras={
+          <>
+            <EditorFileMenu onSave={handleSaveNow} saveBusy={savingCount > 0} />
+            <EditorAiMenu
+              onVerify={runVerify}
+              verifying={verifying}
+              onRefineAll={() => setRefineAllOpen(true)}
+            />
+            <NotificationBell />
+            <span className="ref-autosave font-khmer" role="status">
+              {savingCount > 0
+                ? "កំពុងរក្សាទុក…"
+                : justSaved
+                  ? "បានរក្សាទុកស្វ័យប្រវត្តិ"
+                  : "រក្សាទុកស្វ័យប្រវត្តិ"}
+            </span>
+          </>
+        }
+      />
+
+      <div className="ref-mobile-tabs" role="tablist" aria-label="ផ្ទាំង Editor">
+        {(
+          [
+            ["preview", "វីដេអូ"],
+            ["lines", "តាមដាន/បន្ទាត់"],
+            ["inspector", "នាំចេញ/Inspector"],
+            ["timeline", "Timeline"],
+          ] as const
+        ).map(([tab, label]) => (
           <button
-            onClick={openExport}
-            disabled={preparingExport}
-            className="btn btn-primary btn-sm shrink-0 disabled:cursor-wait disabled:opacity-70"
+            key={tab}
+            type="button"
+            role="tab"
+            aria-selected={mobileTab === tab}
+            className={cn("font-khmer", mobileTab === tab && "is-active")}
+            onClick={() => handleMobileTabChange(tab)}
           >
-            {preparingExport ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : (
-              <Download size={14} />
-            )}
-            <span className="font-khmer">{preparingExport ? "កំពុងរក្សាទុក…" : "នាំចេញ"}</span>
-            <span className="hidden text-[10px] text-white/60 xl:inline">Export</span>
+            {label}
           </button>
-        </div>
-      </header>
+        ))}
+      </div>
 
-      {/* Phase 8 — mobile tabs (<1024px): Preview / Lines / Inspector /
-          Timeline. display:none above 1024px, so the desktop grid is
-          untouched. The tabs switch the real panels via data-mobile-tab
-          on the shell root (see the Phase 8 CSS section). */}
-      <EditorMobileTabs value={mobileTab} onChange={handleMobileTabChange} total={segments.length} />
+      <div className="ref-editor-main">
+        <ReferenceSidebar active={sidebarActive} onAction={handleSidebar} logBusy={logBusy} />
 
-      {/* ── Main row (Shark centre): preview column · subtitle table ·
-          Inspector drawer ──────────────────────────────────────── */}
-      <div className="editor-area-workspace">
-        {/* LEFT — video preview (VideoStage reused as-is) + slim icon rail,
-            or the Captions/Branding panel on the second tab. */}
-        <aside className="editor-panel editor-leftcol">
-          <div className="editor-panel-header flex shrink-0 items-center gap-1 border-b border-white/[0.06] px-2 py-2" role="tablist" aria-label="ផ្ទាំងវីដេអូ និងអត្ថបទ">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={leftTab === "segments"}
-              onClick={() => setLeftTab("segments")}
-              className={cn("editor-tab flex flex-1 items-center justify-center", leftTab === "segments" && "editor-tab-active")}
-            >
-              <span className="font-khmer">វីដេអូ</span> / Video
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={leftTab === "captions"}
-              onClick={() => setLeftTab("captions")}
-              className={cn("editor-tab flex flex-1 items-center justify-center", leftTab === "captions" && "editor-tab-active")}
-            >
-              <span className="font-khmer">អត្ថបទ</span> / Captions
-            </button>
-          </div>
-          {leftTab === "segments" ? (
-            <div className="flex min-h-0 flex-1 flex-col">
-              <EditorPreviewHeader design={design} onDesignChange={updateDesign} />
-              <div className="flex min-h-0 flex-1">
-                {/* Slim vertical icon rail — every button is a real handler. */}
-                <div className="flex w-11 shrink-0 flex-col items-center gap-1 border-r border-white/[0.06] py-2">
-                  <button
-                    onClick={openGlossary}
-                    className="grid h-9 w-9 place-items-center rounded-lg text-white/70 transition hover:bg-white/[0.06] hover:text-white"
-                    aria-label="វចនានុក្រម"
-                    title="វចនានុក្រម"
-                  >
-                    <BookOpen size={15} />
-                  </button>
-                  <button
-                    onClick={() => setLeftTab("captions")}
-                    className="grid h-9 w-9 place-items-center rounded-lg text-white/70 transition hover:bg-white/[0.06] hover:text-white"
-                    aria-label="អត្ថបទ និងស្លាកក្រេឌីត"
-                    title="អត្ថបទ និងស្លាកក្រេឌីត (Captions)"
-                  >
-                    <Captions size={15} />
-                  </button>
-                  <button
-                    onClick={() => handleToggleMute("dub")}
-                    aria-pressed={muted.dub}
-                    className="grid h-9 w-9 place-items-center rounded-lg text-white/70 transition hover:bg-white/[0.06] hover:text-white"
-                    aria-label={muted.dub ? "បើកសំឡេងឌូប" : "បិទសំឡេងឌូប"}
-                    title={muted.dub ? "បើកសំឡេងឌូប (M)" : "បិទសំឡេងឌូប (M)"}
-                  >
-                    {muted.dub ? <VolumeX size={15} /> : <Volume2 size={15} />}
-                  </button>
-                </div>
-                <div className="editor-stage-bg min-w-0 flex-1 overflow-y-auto p-3">
-                  <VideoStage
-                    videoUrl={project?.video_url}
-                    backgroundAudioUrl={project?.background_audio_url}
-                    poster={project?.thumbnail_url}
-                    segments={segments}
-                    speakers={speakers}
-                    selectedId={selectedId}
-                    seek={seek}
-                    onSelect={selectAndSeek}
-                    design={design}
-                    onDesignChange={updateDesign}
-                    onTimeUpdate={handleVideoTimeUpdate}
-                    playbackCommand={playbackCommand}
-                    mutedDub={effectiveMutedDub}
-                    mutedBackground={effectiveMutedBackground}
-                    showCaptions={!effectiveCaptionsHidden}
-                    hideHeader
-                    playbackRate={playbackRate}
-                    dubVolume={dubVolume}
-                    backgroundVolume={backgroundVolume}
-                  />
-                </div>
-              </div>
-              <EditorTransportBar
-                isPlaying={isPlaying}
-                onTogglePlay={togglePlay}
-                onPrev={goToPrevSegment}
-                onNext={goToNextSegment}
-                time={videoTime}
-                duration={duration}
-                mutedDub={muted.dub}
-                onToggleMuteDub={() => handleToggleMute("dub")}
-                playbackRate={playbackRate}
-                onPlaybackRateChange={setPlaybackRate}
-                dubVolume={dubVolume}
-                onDubVolumeChange={setDubVolume}
-                mutedBackground={muted.background}
-                onToggleMuteBackground={() => handleToggleMute("background")}
-                backgroundVolume={backgroundVolume}
-                onBackgroundVolumeChange={setBackgroundVolume}
-                hasBackgroundAudio={Boolean(project?.background_audio_url)}
+        {/* LEFT — pipeline monitor, with the virtualized lines list behind
+            its Lines tab so no editing feature disappears. */}
+        <aside
+          className="ref-left-panel"
+          data-mobile-visible={mobileTab === "lines"}
+          aria-label="តាមដាន Pipeline និងបន្ទាត់"
+        >
+          <ReferenceLeftTabs value={leftTabRef} onChange={setLeftTabRef} total={counts.total} />
+          {leftTabRef === "lines" ? (
+            <div className="ref-left-body ref-lines-body">
+              <EditorLinesToolbar
+                query={query}
+                onQueryChange={setQuery}
+                speakerFilter={speakerFilter}
+                onSpeakerFilterChange={setSpeakerFilter}
+                speakers={speakers}
+                issuesOnly={issuesOnly}
+                flaggedCount={counts.flagged}
+                onToggleIssuesOnly={handleToggleIssues}
+                inspectorOpen={rightTab === "inspector"}
+                onToggleInspector={() =>
+                  setRightTab((tab) => (tab === "inspector" ? "export" : "inspector"))
+                }
               />
+              <div
+                className="px-3 py-1 text-xs tabular-nums text-white/60"
+                title={`លទ្ធផលតម្រង មិនមែនជាចំនួនសរុបទេ។ ${EDITOR_COUNT_OVERLAP_NOTE}`}
+              >
+                {filteredSegments.length} / {counts.total} ប្រយោគ
+                {issuesOnly ? ` · សញ្ញា ${filteredSegments.length}` : ""}
+              </div>
+              {checkedSegments.length > 0 && (
+                <EditorBulkBar
+                  selectedCount={checkedSegments.length}
+                  lockedCount={checkedLockedCount}
+                  busy={bulkBarBusy}
+                  onRefine={handleBulkRefine}
+                  onRegen={handleBulkRegen}
+                  onToggleLock={handleBulkToggleLock}
+                  onClear={handleClearChecked}
+                />
+              )}
+              <div className="ref-lines-list">
+                <SegmentList
+                  segments={filteredSegments}
+                  speakers={speakers}
+                  selectedId={selectedId}
+                  saveStates={saveStates}
+                  flags={flags}
+                  onSelect={selectAndSeek}
+                  onTextChange={handleTextChange}
+                  onRefine={handleRefine}
+                  onRegen={handleRegen}
+                  onToggleLock={handleToggleLock}
+                  onSpeakerChange={handleSpeakerChange}
+                  checkedIds={checkedIds}
+                  onToggleChecked={handleToggleChecked}
+                  onToggleCheckedAll={handleToggleCheckedAll}
+                  totalCount={segments.length}
+                  onClearFilters={handleClearFilters}
+                />
+              </div>
             </div>
           ) : (
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
-              {/* CaptionBranding already renders CreditOverlayStudio inside its
-                  own panel — rendering CreditOverlayStudio a second time here
-                  would duplicate the studio (separate undo stacks, same design). */}
-              <CaptionBranding projectId={id} design={design} onChange={updateDesign} onPreviewEffect={handlePreviewEffect} />
-            </div>
-          )}
-          {inspectorOpen && (
-            <aside className="editor-panel editor-inspector">
-            <div className="editor-panel-header flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2.5">
-              <h2 className="text-sm font-semibold text-white/85">Inspector</h2>
-              <span className="flex items-center gap-2">
-                {selected && (
-                  <span className="text-xs tabular-nums text-white/60">
-                    #{selected.idx + 1} · {formatTime(selected.start, true)} – {formatTime(selected.end, true)}
-                  </span>
-                )}
-                <button
-                  onClick={() => setInspectorOpen(false)}
-                  className="grid h-7 w-7 place-items-center rounded-lg text-white/60 transition hover:bg-white/[0.06] hover:text-white"
-                  aria-label="បិទ Inspector"
-                  title="បិទ Inspector"
-                >
-                  <X size={14} />
-                </button>
-              </span>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-3">
-              <Inspector
-                segment={selected}
-                speakers={speakers}
-                refineMode={refineMode}
-                onRefineMode={setRefineMode}
-                onRefine={handleRefine}
-                onRefineAllClick={() => setRefineAllOpen(true)}
-                onRegen={handleRegen}
-                onToggleLock={handleToggleLock}
-                onSpeakerChange={handleSpeakerChange}
-                onTextChange={handleTextChange}
-                glossaryCount={payload.glossary.length}
-                onOpenGlossary={openGlossary}
-                projectId={id}
-                onSelectFirst={segments.length > 0 ? () => selectAndSeek(segments[0].id) : undefined}
+            <div className="ref-left-body">
+              <ReferenceMonitor
+                snapshot={pipelineSnapshot}
+                counts={counts}
+                filter={leftTabRef}
+                onWorkerAction={handleWorkerAction}
+                onGenerateMissing={() => void handleBulkGenerateMissing()}
+                bulkGenerating={bulkGenProgress !== null}
+                bulkGenDone={bulkGenProgress?.done ?? 0}
+                bulkGenTotal={bulkGenProgress?.total ?? 0}
+                pipelineControl={
+                  <EditorPipelinePopover counts={counts} sourceLangLabel={sourceLangLabel} />
+                }
               />
             </div>
-            </aside>
           )}
         </aside>
 
-        <EditorSplitter
-          axis="x"
-          targetRef={shellRootRef}
-          cssVar="--editor-left-width"
-          min={400}
-          max={560}
-          onCommit={(px) => useEditorShellStore.getState().setLeftWidth(px)}
-        />
-
-        {/* RIGHT — subtitle table + status line. */}
-        <section className="editor-centercol">
-          <PanelHeader title="បន្ទាត់ · Lines">
-            <span
-              className="text-xs tabular-nums text-white/60"
-              title={`ចំនួនប្រយោគដែលត្រូវនឹងតម្រង ក្នុងចំណោមប្រយោគសរុប — នេះជាលទ្ធផលតម្រង មិនមែនជាចំនួន P2 ទេ (Filtered / total — a filter result, not a P2 count). ${EDITOR_COUNT_OVERLAP_NOTE}`}
+        {/* CENTRE — preview + framing + the one transport. */}
+        <main
+          className="ref-center-panel"
+          data-mobile-visible={mobileTab === "preview" || mobileTab === "timeline"}
+          aria-label="មើលវីដេអូជាមុន"
+        >
+          <div className="ref-preview-head">
+            <div className="ref-preview-title">
+              <strong className="font-khmer">មើលជាមុន</strong>
+              <span title={projectLabel}>{projectLabel}</span>
+            </div>
+            <button
+              type="button"
+              className="ref-btn"
+              onClick={handleRefreshProject}
+              title="ផ្ទុកគម្រោងឡើងវិញ (Refresh)"
             >
-              {filteredSegments.length} / {counts.total} ប្រយោគ
-              {issuesOnly ? ` · សញ្ញា ${filteredSegments.length}` : ""}
-            </span>
-          </PanelHeader>
-          <EditorLinesToolbar
-            query={query}
-            onQueryChange={setQuery}
-            speakerFilter={speakerFilter}
-            onSpeakerFilterChange={setSpeakerFilter}
-            speakers={speakers}
-            issuesOnly={issuesOnly}
-            flaggedCount={counts.flagged}
-            onToggleIssuesOnly={() =>
-              router.replace(
-                issuesOnly ? `/projects/${id}/editor` : `/projects/${id}/editor?issues=1`
-              )
-            }
-            inspectorOpen={inspectorOpen}
-            onToggleInspector={() => setInspectorOpen((value) => !value)}
-          />
-          {checkedSegments.length > 0 && (
-            <EditorBulkBar
-              selectedCount={checkedSegments.length}
-              lockedCount={checkedLockedCount}
-              busy={bulkBarBusy}
-              onRefine={handleBulkRefine}
-              onRegen={handleBulkRegen}
-              onToggleLock={handleBulkToggleLock}
-              onClear={handleClearChecked}
-            />
-          )}
-          <div className="editor-lines-list">
-            <SegmentList
-              segments={filteredSegments}
-              speakers={speakers}
-              selectedId={selectedId}
-              saveStates={saveStates}
-              flags={flags}
-              onSelect={selectAndSeek}
-              onTextChange={handleTextChange}
-              onRefine={handleRefine}
-              onRegen={handleRegen}
-              onToggleLock={handleToggleLock}
-              onSpeakerChange={handleSpeakerChange}
-              checkedIds={checkedIds}
-              onToggleChecked={handleToggleChecked}
-              onToggleCheckedAll={handleToggleCheckedAll}
-              totalCount={segments.length}
-              onClearFilters={handleClearFilters}
-            />
+              <RefreshCw size={14} aria-hidden="true" />
+              <span className="font-khmer">ផ្ទុកឡើងវិញ</span>
+            </button>
+            <button
+              type="button"
+              className="ref-btn"
+              onClick={handleExpandPreview}
+              title="ពង្រីកពេញអេក្រង់ (Expand)"
+            >
+              <Expand size={14} aria-hidden="true" />
+              <span className="font-khmer">ពង្រីក</span>
+            </button>
           </div>
-        </section>
-
-      </div>
-
-      <EditorActionBar
-        onGenerate={() => selected && handleRegen(selected)}
-        generateDisabled={!selected || selected.locked || regenId !== null || bulkGenProgress !== null}
-        generateBusy={regenId === selected?.id}
-        generateTitle={
-          !selected
-            ? "ជ្រើសប្រយោគមួយក្នុងតារាងជាមុនសិន"
-            : selected.locked
-              ? "ប្រយោគនេះត្រូវបានចាក់សោ — សូមដោះសោជាមុនសិន"
-              : `បង្កើតសំឡេងឡើងវិញសម្រាប់ប្រយោគ #${selected.idx + 1}`
-        }
-        missingCount={counts.missing}
-        bulkGenerating={bulkGenProgress !== null}
-        bulkGenDone={bulkGenProgress?.done ?? 0}
-        bulkGenTotal={bulkGenProgress?.total ?? 0}
-        regenBusy={regenId !== null}
-        onGenerateMissing={handleBulkGenerateMissing}
-        onRecap={runVerify}
-        verifying={verifying}
-        readyCount={readyCount}
-        total={segments.length}
-        flaggedCount={flaggedSegmentIds.size}
-        issuesOnly={issuesOnly}
-        onToggleFixLines={() =>
-          router.replace(
-            issuesOnly ? `/projects/${id}/editor` : `/projects/${id}/editor?issues=1`
-          )
-        }
-        zoom={zoom}
-        onZoomChange={handleZoomChange}
-      />
-
-      {/* ── Bottom row (Shark bottom): TOOLS panel · voice action bar ·
-          Timeline (unchanged) ─────────────────────────────────── */}
-      <section className="editor-area-dock">
-        <div className="editor-dock-resize">
-          <EditorSplitter
-            axis="y"
-            targetRef={shellRootRef}
-            cssVar="--editor-dock-height"
-            min={120}
-            max={480}
-            onCommit={(px) => useEditorShellStore.getState().setDockHeight(px)}
-          />
-        </div>
-        <PanelHeader title="បន្ទាត់ពេលវេលា · Timeline">
-          <button
-            type="button"
-            onClick={() => shellSetDockCollapsed(!shellDockCollapsed)}
-            aria-expanded={!shellDockCollapsed}
-            aria-label={shellDockCollapsed ? "បើក Timeline" : "បិទ Timeline"}
-            title={shellDockCollapsed ? "បើក Timeline (Expand timeline)" : "បិទ Timeline (Collapse timeline)"}
-            className="editor-dock-collapse"
-          >
-            {shellDockCollapsed ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-          </button>
-        </PanelHeader>
-        <div className="editor-dock-body">
-        <EditorToolsRail
-          onCaptions={() => setLeftTab("captions")}
-          onCredit={() => setLeftTab("captions")}
-          onGlossary={openGlossary}
-          glossaryCount={payload.glossary.length}
-          onVerify={runVerify}
-          verifying={verifying}
-          onRefineAll={() => setRefineAllOpen(true)}
-        />
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <TimelineOverview
-            segments={segments}
-            speakers={speakers}
-            duration={duration}
-            playhead={videoTime}
-            view={timelineView}
-            onSeek={handleSeek}
-            onScrollTo={handleOverviewScroll}
-          />
-          <div className="editor-timeline-wrap">
-            <Timeline
+          <div ref={previewRef} className="ref-preview-stage">
+            <VideoStage
+              reference
+              videoUrl={project?.video_url}
+              backgroundAudioUrl={project?.background_audio_url}
+              poster={project?.thumbnail_url}
               segments={segments}
               speakers={speakers}
               selectedId={selectedId}
-              selectedSegmentId={selectedId != null ? String(selectedId) : null}
-              waveform={project?.waveform}
+              seek={seek}
               onSelect={selectAndSeek}
-              onSelectSegment={handleSelectSegmentId}
-              onSeek={handleSeek}
-              currentTime={videoTime}
-              duration={duration}
-              zoom={zoom}
-              onZoomChange={handleZoomChange}
-              onViewportChange={setTimelineView}
-              scrollTo={overviewScroll}
-              muted={muted}
-              solo={solo}
-              onToggleMute={handleToggleMute}
-              onToggleSolo={handleToggleSolo}
+              design={design}
+              onDesignChange={updateDesign}
+              onTimeUpdate={handleVideoTimeUpdate}
+              playbackCommand={playbackCommand}
+              mutedDub={effectiveMutedDub}
+              mutedBackground={effectiveMutedBackground}
+              showCaptions={!effectiveCaptionsHidden}
+              hideHeader
+              playbackRate={playbackRate}
+              dubVolume={dubVolume}
+              backgroundVolume={backgroundVolume}
+              onRelinkSource={(file) => void handleRelinkSource(file)}
+              relinking={relinking}
             />
           </div>
-        </div>
+          <div className="ref-framing-bar">
+            <EditorPreviewHeader design={design} onDesignChange={updateDesign} />
+          </div>
+          <div className="ref-transport" role="group" aria-label="បញ្ជាការលេងវីដេអូ">
+            <button
+              type="button"
+              className="ref-play-btn"
+              onClick={togglePlay}
+              aria-label={isPlaying ? "ផ្អាកវីដេអូ" : "លេងវីដេអូ"}
+              title={isPlaying ? "ផ្អាក (Pause)" : "លេង (Play)"}
+            >
+              {isPlaying ? <Pause size={17} /> : <Play size={17} className="translate-x-[1px]" />}
+            </button>
+            <button
+              type="button"
+              className="ref-icon-btn"
+              onClick={goToPrevSegment}
+              aria-label="ប្រយោគមុន"
+              title="ប្រយោគមុន (Previous line)"
+            >
+              <SkipBack size={15} />
+            </button>
+            <button
+              type="button"
+              className="ref-icon-btn"
+              onClick={goToNextSegment}
+              aria-label="ប្រយោគបន្ទាប់"
+              title="ប្រយោគបន្ទាប់ (Next line)"
+            >
+              <SkipForward size={15} />
+            </button>
+            <select
+              value={playbackRate}
+              onChange={(event) => setPlaybackRate(Number(event.target.value))}
+              aria-label="ល្បឿនលេង (Playback speed)"
+              title="ល្បឿនលេង (Playback speed)"
+            >
+              {[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                <option key={rate} value={rate}>
+                  {rate}×
+                </option>
+              ))}
+            </select>
+            <input
+              className="ref-seek"
+              type="range"
+              min={0}
+              max={Math.max(0, duration)}
+              step={0.1}
+              value={Math.min(videoTime, duration || 0)}
+              onChange={(event) => handleSeek(Number(event.target.value))}
+              aria-label="រំកិលវីដេអូ (Seek)"
+            />
+            <span className="ref-timecode">{timeLabel}</span>
+            <span className="ref-transport-audio">
+              <button
+                type="button"
+                className="ref-icon-btn"
+                onClick={() => handleToggleMute("dub")}
+                aria-pressed={muted.dub}
+                aria-label={muted.dub ? "បើកសំឡេងខ្មែរ" : "បិទសំឡេងខ្មែរ"}
+                title="សំឡេងខ្មែរ (Khmer dub mute, M)"
+              >
+                {muted.dub ? <VolumeX size={15} /> : <Volume2 size={15} />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={Math.round(dubVolume * 100)}
+                disabled={muted.dub}
+                onChange={(event) => setDubVolume(Number(event.target.value) / 100)}
+                aria-label="កម្រិតសំឡេងខ្មែរ (Dub volume)"
+                title="កម្រិតសំឡេងខ្មែរ (Dub volume)"
+              />
+              <button
+                type="button"
+                className="ref-icon-btn"
+                onClick={() => handleToggleMute("background")}
+                aria-pressed={muted.background}
+                aria-label={muted.background ? "បើកសំឡេងផ្ទៃខាងក្រោយ" : "បិទសំឡេងផ្ទៃខាងក្រោយ"}
+                title="សំឡេងផ្ទៃខាងក្រោយ (Background mute)"
+              >
+                {muted.background ? <VolumeX size={15} /> : <Volume2 size={15} />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={Math.round(backgroundVolume * 100)}
+                disabled={muted.background}
+                onChange={(event) => setBackgroundVolume(Number(event.target.value) / 100)}
+                aria-label="កម្រិតសំឡេងផ្ទៃខាងក្រោយ (Background volume)"
+                title="កម្រិតសំឡេងផ្ទៃខាងក្រោយ (Background volume)"
+              />
+            </span>
+          </div>
+        </main>
+
+        {/* RIGHT — export options by default; Inspector and captions /
+            branding are tabs so detailed editing stays reachable. */}
+        <aside
+          className="ref-right-panel"
+          data-mobile-visible={mobileTab === "inspector"}
+          aria-label="នាំចេញ និងកែប្រយោគ"
+        >
+          <div className="ref-right-tabs" role="tablist" aria-label="ផ្ទាំងខាងស្តាំ">
+            {(
+              [
+                ["export", "នាំចេញ"],
+                ["inspector", "Inspector"],
+                ["captions", "អត្ថបទ / Logo"],
+              ] as const
+            ).map(([tab, label]) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                aria-selected={rightTab === tab}
+                className={cn("ref-right-tab font-khmer", rightTab === tab && "is-active")}
+                onClick={() => setRightTab(tab)}
+              >
+                {label}
+              </button>
+            ))}
+            {selected && rightTab === "inspector" && (
+              <span className="ml-auto self-center text-xs tabular-nums text-white/60">
+                #{selected.idx + 1} · {formatTime(selected.start, true)} –{" "}
+                {formatTime(selected.end, true)}
+              </span>
+            )}
+          </div>
+          <div className="ref-right-body">
+            {rightTab === "export" && (
+              <ReferenceExportPanel
+                design={design}
+                onDesignChange={updateDesign}
+                state={exportState}
+                onStateChange={(patch) =>
+                  setExportState((current) => ({ ...current, ...patch }))
+                }
+                onExport={() => void runReferenceExport()}
+                onStopExport={() => {
+                  exportCancelRef.current = true;
+                }}
+                exporting={exporting}
+                exportStatus={exportStatus}
+                exportLog={exportLog}
+                onOpenCaptions={() => setRightTab("captions")}
+                onOpenExportPage={() => void openExport()}
+                copyrightCheck={copyrightCheck}
+                copyrightAcknowledged={copyrightAcknowledged}
+                onCopyrightAcknowledged={setCopyrightAcknowledged}
+              />
+            )}
+            {rightTab === "inspector" && (
+              <div className="ref-right-scroll">
+                <Inspector
+                  segment={selected}
+                  speakers={speakers}
+                  refineMode={refineMode}
+                  onRefineMode={setRefineMode}
+                  onRefine={handleRefine}
+                  onRefineAllClick={() => setRefineAllOpen(true)}
+                  onRegen={handleRegen}
+                  onToggleLock={handleToggleLock}
+                  onSpeakerChange={handleSpeakerChange}
+                  onTextChange={handleTextChange}
+                  glossaryCount={payload.glossary.length}
+                  onOpenGlossary={openGlossary}
+                  projectId={id}
+                  onSelectFirst={segments.length > 0 ? () => selectAndSeek(segments[0].id) : undefined}
+                />
+              </div>
+            )}
+            {rightTab === "captions" && (
+              <div className="ref-right-scroll">
+                {/* CaptionBranding already renders CreditOverlayStudio —
+                    rendering it again would duplicate the studio. */}
+                <CaptionBranding
+                  projectId={id}
+                  design={design}
+                  onChange={updateDesign}
+                  onPreviewEffect={handlePreviewEffect}
+                />
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* BOTTOM — reference timeline toolbar + V/A/S/A2/FX tracks. */}
+      <section className="ref-timeline-region" aria-label="Timeline">
+        <ReferenceTimelineToolbar
+          fileLabel={projectLabel}
+          follow={followTimeline}
+          onFollow={setFollowTimeline}
+          onRefresh={handleRefreshProject}
+          qaPct={pipelineSnapshot.qaPct}
+          issuesOnly={issuesOnly}
+          onToggleIssues={handleToggleIssues}
+          canUndo={textUndoRef.current.length > 0}
+          canRedo={textRedoRef.current.length > 0}
+          onUndo={handleUndoText}
+          onRedo={handleRedoText}
+          onPrev={goToPrevSegment}
+          onNext={goToNextSegment}
+          onNextGap={handleNextGap}
+          snap={snapTimeline}
+          onSnap={setSnapTimeline}
+          syncPreview={syncPreview}
+          onSyncPreview={setSyncPreview}
+          onEdit={() => setRightTab("inspector")}
+          onRegenerate={() => selected && void handleRegen(selected)}
+          regenerateDisabled={!selected || selected.locked || regenId !== null}
+          onTtsExport={() => void handleTtsThenExport()}
+          ttsExportDisabled={exporting || bulkGenProgress !== null}
+          frameRatio={design.frameRatio}
+          onFrameRatio={(frameRatio) => updateDesign({ frameRatio })}
+          zoom={zoom}
+          onZoomChange={handleZoomChange}
+          onFit={() => {
+            handleZoomChange(1);
+            handleOverviewScroll(0);
+          }}
+          timeLabel={timeLabel}
+          statusLine={timelineStatus}
+        />
+        <TimelineOverview
+          segments={segments}
+          speakers={speakers}
+          duration={duration}
+          playhead={videoTime}
+          view={timelineView}
+          onSeek={handleSeek}
+          onScrollTo={handleOverviewScroll}
+        />
+        <div className="ref-timeline-scroll">
+          <Timeline
+            reference
+            segments={segments}
+            speakers={speakers}
+            selectedId={selectedId}
+            selectedSegmentId={selectedId != null ? String(selectedId) : null}
+            waveform={project?.waveform}
+            flaggedIds={flaggedSegmentIds}
+            fxEnabled={
+              design.showLogo && Boolean(design.credit.trim() || design.logoData)
+            }
+            fxLabel={design.credit.trim() || "ស្រទាប់លើ / Logo"}
+            follow={followTimeline}
+            snap={snapTimeline}
+            syncPreview={syncPreview}
+            onSelect={selectAndSeek}
+            onSelectSegment={handleSelectSegmentId}
+            onSeek={handleSeek}
+            currentTime={videoTime}
+            duration={duration}
+            zoom={zoom}
+            onZoomChange={handleZoomChange}
+            onViewportChange={setTimelineView}
+            scrollTo={overviewScroll}
+            muted={muted}
+            solo={solo}
+            onToggleMute={handleToggleMute}
+            onToggleSolo={handleToggleSolo}
+          />
         </div>
       </section>
 
-      <EditorStatusBar
-        selected={selected}
-        readyCount={readyCount}
-        total={segments.length}
-        needsRetryCount={needsRetryCount}
-        flaggedCount={flaggedSegmentIds.size}
-        lockedCount={lockedCount}
-        refinedCount={refinedCount}
-        speakersCount={speakers.length}
-        coverage={coverage}
-        flagsCount={flags.length}
-        verifying={verifying}
-        bulkGenerating={bulkGenProgress !== null}
-        bulkGenDone={bulkGenProgress?.done ?? 0}
-        bulkGenTotal={bulkGenProgress?.total ?? 0}
-        projectId={id}
-      />
       <Modal
         open={refineAllOpen}
         onClose={() => !bulkBusy && setRefineAllOpen(false)}

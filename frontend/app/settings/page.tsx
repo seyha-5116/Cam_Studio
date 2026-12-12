@@ -1243,7 +1243,7 @@ export default function SettingsPage() {
             <div className="mt-4 flex items-center justify-between rounded-xl border border-white/[0.06] bg-black/20 px-3 py-2.5">
               <div className="flex items-center gap-2">
                 <BadgeCheck size={13} className="text-emerald-400" />
-                <span className="font-khmer text-[12.5px] text-white/55">CamDub Studio v1.0</span>
+                <span className="font-khmer text-[12.5px] text-white/55">CamDub Studio v3.0</span>
               </div>
               <Link href="/" className="text-[12px] text-emerald-300/75 hover:text-emerald-200">
                 ត្រឡប់ទៅផ្ទះ

@@ -1,36 +1,38 @@
 "use client";
 
 /**
- * Editor top-bar menus (Phase 3 of the editor UI rebuild).
+ * Editor top-bar menus (Phase 3 of the editor UI rebuild, v3 step 3).
  *
- * Two interactive menus that live in the 52px top bar. They render the
+ * Interactive menus that live in the 48px top bar. They render the
  * EXISTING editor behaviour — no handler, API or data-model changes here.
  * The page (`app/projects/[id]/editor/page.tsx`) wires them to the existing
  * state and handlers.
  *
- * - EditorPipelinePopover — replaces the Phase 2 compact Pipeline summary
- *   chip (a tooltip-only label) with a real popover. It shows real data
- *   only: the engines the editor already displays (see ENGINE_LABELS
- *   below), the project's source language, the dub language (Khmer), and
- *   the counts breakdown from `selectEditorCounts` (lib/editorCounts.ts),
- *   each count with its definition and the overlap rule.
- * - EditorFileMenu — replaces the old File / Import Folder links with a
- *   real menu. Every item maps to a real existing action or route:
- *   New project -> `/` (the home page is where a project is created,
- *   via UploadDropzone + `api.createProject`); Import -> `/projects`
- *   (the old Import Folder link's destination); Save -> the existing
- *   autosave flush path (`flushPendingEdits` + design save, the same
- *   save `openExport` runs before routing); Settings -> `/settings`.
- *   No action is invented. The top-bar Settings icon is removed by the
- *   same patch — Settings now has ONE primary place (this menu).
+ * - EditorPipelinePopover — the ONE pipeline chip (centre of the top bar)
+ *   with a real popover. It shows real data only: the engines the editor
+ *   already displays (see ENGINE_LABELS below), the project's source
+ *   language, the dub language (Khmer), and the counts breakdown from
+ *   `selectEditorCounts` (lib/editorCounts.ts), each count with its
+ *   definition and the overlap rule.
+ * - EditorFileMenu — a real File menu. Every item maps to a real existing
+ *   action or route: New project -> `/` (the home page is where a project
+ *   is created, via UploadDropzone + `api.createProject`); Import ->
+ *   `/projects` (the old Import Folder link's destination); Save -> the
+ *   existing autosave flush path (`flushPendingEdits` + design save, the
+ *   same save `openExport` runs before routing); Settings -> `/settings`.
+ *   No action is invented.
+ * - EditorAiMenu (v3 step 3) — Verify + Refine all, the SAME handlers the
+ *   dock tools rail uses (runVerify / open the refine-all modal). The
+ *   tools-rail duplicates are removed in step 7.
  *
- * Both panels use `position: fixed` anchored under their trigger. The
- * top bar has `overflow: hidden`, so an absolutely-positioned panel
- * inside it would be clipped; a fixed panel escapes that (no transformed
- * ancestor sits between it and the viewport). A panel is compact
- * (max-height 60vh, internally scrollable), closes on outside click and
- * on Escape, and never covers the whole workspace — it is a small
- * anchored panel, not a modal.
+ * All panels use `position: fixed` anchored to their trigger. The top
+ * bar has `overflow: hidden`, so an absolutely-positioned panel inside it
+ * would be clipped; a fixed panel escapes that (no transformed ancestor
+ * sits between it and the viewport). A panel is compact (max-height
+ * 60vh, internally scrollable), closes on outside click and on Escape,
+ * and never covers the whole workspace — it is a small anchored panel,
+ * not a modal. `useAnchoredPanel` + `PANEL_CLASS` are exported for the
+ * app rail's engine popover (EditorAppRail).
  *
  * Visible Khmer labels come from `lib/i18n` (section "editor"); English
  * appears only in `title` tooltips, per the Khmer-first rule.
@@ -54,7 +56,10 @@ import {
   Plus,
   Save,
   Settings,
+  ShieldCheck,
+  Sparkles,
   Volume2,
+  Wand2,
   X,
 } from "lucide-react";
 
@@ -82,11 +87,16 @@ const ENGINE_LABELS = {
 } as const;
 
 // ── Shared anchored-panel behaviour ────────────────────────────────────────
-// One hook for both menus: open/close, fixed position under the trigger
-// (clamped inside the viewport), close on outside click and on Escape,
-// reposition on window resize.
+// One hook for every top-bar/rail menu: open/close, fixed position
+// anchored to the trigger (clamped inside the viewport), close on
+// outside click and on Escape, reposition on window resize.
+// Placements: below-start (File menu), below-end (AI menu, right side),
+// above-start (engine popover at the bottom of the app rail).
 
-function useAnchoredPanel(panelWidth: number) {
+export function useAnchoredPanel(
+  panelWidth: number,
+  placement: "below-start" | "below-end" | "above-start" = "below-start",
+) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
@@ -96,17 +106,21 @@ function useAnchoredPanel(panelWidth: number) {
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    const anchorLeft =
+      placement === "below-end" ? rect.right - panelWidth : rect.left;
     const left = Math.max(
       8,
-      Math.min(rect.left, window.innerWidth - panelWidth - 8),
+      Math.min(anchorLeft, window.innerWidth - panelWidth - 8),
     );
     setStyle({
-      top: rect.bottom + 6,
+      ...(placement === "above-start"
+        ? { bottom: window.innerHeight - rect.top + 6 }
+        : { top: rect.bottom + 6 }),
       left,
       width: panelWidth,
       maxHeight: "min(60vh, 460px)",
     });
-  }, [panelWidth]);
+  }, [panelWidth, placement]);
 
   const close = useCallback(() => setOpen(false), []);
 
@@ -154,7 +168,7 @@ function useAnchoredPanel(panelWidth: number) {
   return { open, toggle, close, triggerRef, panelRef, style };
 }
 
-const PANEL_CLASS =
+export const PANEL_CLASS =
   "fixed z-[9000] overflow-y-auto rounded-[10px] border border-[var(--editor-border)] bg-[var(--editor-panel)] text-[var(--editor-text)] shadow-[var(--editor-shadow-menu)]";
 
 // ── Pipeline popover ───────────────────────────────────────────────────────
@@ -235,13 +249,13 @@ export function EditorPipelinePopover({
           </div>
 
           <div className="px-3 py-2">
-            <p className="pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wide text-white/40">
+            <p className="pb-1 pt-1 text-[12px] font-semibold uppercase tracking-wide text-white/40">
               {t("editor", "pipelineEngines")}
             </p>
             <dl className="divide-y divide-white/[0.06]">
               <div className="flex items-center justify-between gap-3 py-1.5">
                 <dt className="flex items-center gap-2 font-khmer text-[13px] text-white/80">
-                  <Mic size={13} className="shrink-0 text-cyan-300" aria-hidden="true" />
+                  <Mic size={13} className="shrink-0 text-[var(--editor-primary)]" aria-hidden="true" />
                   {t("editor", "pipelineStt")}
                 </dt>
                 <dd className="text-[13px] tabular-nums text-white/90">
@@ -250,7 +264,7 @@ export function EditorPipelinePopover({
               </div>
               <div className="flex items-center justify-between gap-3 py-1.5">
                 <dt className="flex items-center gap-2 font-khmer text-[13px] text-white/80">
-                  <Languages size={13} className="shrink-0 text-cyan-300" aria-hidden="true" />
+                  <Languages size={13} className="shrink-0 text-[var(--editor-primary)]" aria-hidden="true" />
                   {t("editor", "pipelineTranslate")}
                 </dt>
                 <dd className="text-[13px] tabular-nums text-white/90">
@@ -259,7 +273,7 @@ export function EditorPipelinePopover({
               </div>
               <div className="flex items-center justify-between gap-3 py-1.5">
                 <dt className="flex items-center gap-2 font-khmer text-[13px] text-white/80">
-                  <Volume2 size={13} className="shrink-0 text-cyan-300" aria-hidden="true" />
+                  <Volume2 size={13} className="shrink-0 text-[var(--editor-primary)]" aria-hidden="true" />
                   {t("editor", "pipelineTts")}
                 </dt>
                 <dd className="text-[13px] tabular-nums text-white/90">
@@ -284,7 +298,7 @@ export function EditorPipelinePopover({
           </div>
 
           <div className="border-t border-[var(--editor-border)] px-3 py-2">
-            <p className="pb-1 pt-1 text-[11px] font-semibold uppercase tracking-wide text-white/40">
+            <p className="pb-1 pt-1 text-[12px] font-semibold uppercase tracking-wide text-white/40">
               {t("editor", "pipelineCounts")}
             </p>
             <dl className="divide-y divide-white/[0.06]">
@@ -393,9 +407,6 @@ export function EditorFileMenu({
       >
         <FolderOpen size={13} aria-hidden="true" />
         <span className="font-khmer">{t("editor", "fileMenu")}</span>
-        <span className="hidden text-[10px] text-white/50 xl:inline">
-          File
-        </span>
         <ChevronDown
           size={12}
           aria-hidden="true"
@@ -467,6 +478,123 @@ export function EditorFileMenu({
               hint="Settings — AI providers, models and keys"
               onNavigate={close}
             />
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+// ── AI menu (v3 step 3) ────────────────────────────────────────────────────
+
+/**
+ * Top-bar AI menu: Verify + Refine all. Both call the SAME handlers the
+ * dock tools rail uses (runVerify / open the refine-all modal in the
+ * page). The tools-rail duplicates are removed in step 7, leaving this
+ * as the one place.
+ */
+export function EditorAiMenu({
+  onVerify,
+  verifying,
+  onRefineAll,
+}: {
+  /** Run Verify (the same runVerify the tools rail and Recap use). */
+  onVerify: () => void;
+  /** True while Verify is running. */
+  verifying: boolean;
+  /** Open the refine-all modal (the same one the tools rail opens). */
+  onRefineAll: () => void;
+}) {
+  const { open, toggle, close, triggerRef, panelRef, style } =
+    useAnchoredPanel(264, "below-end");
+
+  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>(
+        '[role="menuitem"]:not([disabled])',
+      ) ?? [],
+    );
+    if (items.length === 0) return;
+    event.preventDefault();
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    let next = 0;
+    if (event.key === "ArrowDown") next = (index + 1) % items.length;
+    else if (event.key === "ArrowUp")
+      next = (index - 1 + items.length) % items.length;
+    else if (event.key === "End") next = items.length - 1;
+    items[next]?.focus();
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={toggle}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={t("editor", "aiMenu")}
+        title={`${t("editor", "aiMenu")} (AI — Verify and Refine all)`}
+        className="btn btn-soft btn-sm shrink-0"
+      >
+        <Sparkles size={13} aria-hidden="true" />
+        <span>{t("editor", "aiMenu")}</span>
+        <ChevronDown
+          size={12}
+          aria-hidden="true"
+          className={open ? "rotate-180 transition-transform" : "transition-transform"}
+        />
+      </button>
+      {open ? (
+        <div
+          ref={panelRef}
+          role="menu"
+          aria-label={t("editor", "aiMenu")}
+          className={PANEL_CLASS}
+          style={style}
+          onKeyDown={handleMenuKeyDown}
+        >
+          <div className="p-1.5">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                onVerify();
+              }}
+              disabled={verifying}
+              title={
+                verifying
+                  ? `${t("editor", "verifyingNow")} (Verify is running)`
+                  : `${t("editor", "aiVerify")} (Verify — check every line's translation)`
+              }
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left font-khmer text-[13px] leading-[1.6] text-white/85 transition hover:bg-white/[0.06] hover:text-white disabled:opacity-40"
+            >
+              <span className="shrink-0 text-white/60" aria-hidden="true">
+                {verifying ? (
+                  <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <ShieldCheck size={14} aria-hidden="true" />
+                )}
+              </span>
+              {verifying ? t("editor", "verifyingNow") : t("editor", "aiVerify")}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                close();
+                onRefineAll();
+              }}
+              title={`${t("editor", "aiRefineAll")} (Refine all — choose a style, locked lines are skipped)`}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left font-khmer text-[13px] leading-[1.6] text-white/85 transition hover:bg-white/[0.06] hover:text-white"
+            >
+              <span className="shrink-0 text-white/60" aria-hidden="true">
+                <Wand2 size={14} aria-hidden="true" />
+              </span>
+              {t("editor", "aiRefineAll")}
+            </button>
           </div>
         </div>
       ) : null}

@@ -30,6 +30,7 @@ from pydantic import BaseModel
 import config
 import db
 import jobs
+import router
 from pipeline.base import exports_dir, preview_dir, project_dir, style_text
 from pipeline import diarize as diarize_pipeline
 from pipeline.copyright import assess_copyright_risk
@@ -58,6 +59,7 @@ from pipeline.demo_data import (
 from pipeline.tts import (
     MAX_STRETCH,
     PRESET_PARAMS,
+    _clip_has_voice,
     _safe_tts_error,
     _slot_duration,
     _voice_for_speaker,
@@ -109,7 +111,19 @@ async def _event_loop_monitor() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    jobs.set_event_loop()
     db.init_db()
+    # v3.0: Starlette spools large uploads to tempfile.tempdir, which on
+    # Windows is C:\\Users\\<user>\\AppData\\Local\\Temp -- John's C: has
+    # 4.7 GB free, so uploading a movie filled C: and died mid-upload
+    # ("error port 8000") before the file ever reached D:\\CamDubTemp.
+    # Spool uploads inside the configured temp folder instead.
+    try:
+        spool_dir = config.temp_dir(db.get_settings()) / "upload-tmp"
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        tempfile.tempdir = str(spool_dir)
+    except Exception:
+        LOGGER.warning("Could not move upload spool dir to temp folder", exc_info=True)
     # P9: migrate any stored legacy Gemini model on startup, before any
     # job or test can read it (code defaults alone never fix SQLite).
     try:
@@ -117,6 +131,20 @@ async def lifespan(_app: FastAPI):
     except Exception:
         LOGGER.warning("Stored model migration failed at startup", exc_info=True)
     jobs.resume_interrupted()
+    # Job router (Phase 1): recover the persistent queue after a restart
+    # (stale 'running' rows back to 'queued', queued/processing projects
+    # enqueued for the dispatcher), then start the background dispatcher.
+    # A router failure must NEVER break backend startup: log and continue.
+    try:
+        recovered = router.recover_on_startup()
+        if recovered:
+            LOGGER.info("Router recovered %d project(s): %s", len(recovered), ", ".join(recovered))
+    except Exception:
+        LOGGER.warning("Router recovery failed at startup", exc_info=True)
+    try:
+        router.start_dispatcher()
+    except Exception:
+        LOGGER.warning("Router dispatcher failed to start", exc_info=True)
     # Workspace deletion may touch many files or encounter locked files on Windows.
     # Keep startup's event loop responsive while doing this maintenance.
     await asyncio.to_thread(cleanup_expired_workspaces)
@@ -127,6 +155,9 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         tasks = [lag_task]
+        router_task = router.stop_dispatcher()
+        if router_task is not None:
+            tasks.append(router_task)
         if _CLEANUP_TASK:
             _CLEANUP_TASK.cancel()
             tasks.append(_CLEANUP_TASK)
@@ -135,7 +166,8 @@ async def lifespan(_app: FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-app = FastAPI(title="CamDub Studio API", version="1.0.0", lifespan=lifespan)
+APP_VERSION = "3.0.0"
+app = FastAPI(title="CamDub Studio API", version=APP_VERSION, lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -150,6 +182,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_error_handler(request: Request, exc: Exception):
+    """Never answer a bare 500 again (v3.0).
+
+    The frontend can only show what the backend sends; a bare
+    "Internal Server Error" became the useless "error port 8000"
+    toast. Log the traceback server-side and answer structured Khmer.
+    """
+    from fastapi.responses import JSONResponse
+
+    LOGGER.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": {
+                "code": "INTERNAL_ERROR",
+                "message": "មានបញ្ហាក្នុង backend។ សូមព្យាយាមម្ដងទៀត — ប្រសិនបើនៅតែបរាជ័យ សូមមើល log ក្នុង backend terminal។",
+            }
+        },
+    )
 
 
 def _temp_project_folder(project_id: str) -> Path:
@@ -176,10 +230,31 @@ def _project_is_busy(project_id: str) -> bool:
     )
 
 
+def _rmtree_collect_errors(folder: Path) -> list[str]:
+    """Remove a tree, deleting everything deletable and reporting the rest.
+
+    Plain shutil.rmtree() stops at the first locked file (Windows:
+    a clip still open in the editor/export) AFTER already deleting
+    part of the tree -- that is how project 21_ lost its source,
+    background and ~3262 voice clips while 1088 clips remained, with
+    no record of what was taken. Collect errors instead, so the
+    caller knows the cleanup is incomplete and must not clear the
+    project's media references.
+    """
+    errors: list[str] = []
+
+    def _onerror(func, path, exc_info):  # noqa: ANN001 - shutil callback
+        errors.append(f"{path}: {exc_info[1]}")
+
+    shutil.rmtree(folder, onerror=_onerror)
+    return errors
+
+
 def cleanup_project_workspace(project: dict[str, Any]) -> int:
     if _project_is_busy(project["id"]):
         raise ValueError("A running project, export, or download cannot be cleaned up")
     removed_bytes = 0
+    failures: list[str] = []
     for folder in _project_workspace_paths(project):
         if folder.is_dir():
             removed_bytes += sum(
@@ -187,50 +262,113 @@ def cleanup_project_workspace(project: dict[str, Any]) -> int:
                 for file in folder.rglob("*")
                 if file.is_file()
             )
-            shutil.rmtree(folder)
+            failures.extend(_rmtree_collect_errors(folder))
+    if failures:
+        # Incomplete: keep every DB reference so the remaining files
+        # stay reachable and recoverable, and say so loudly.
+        LOGGER.error(
+            "Workspace cleanup INCOMPLETE for %s (%s): %d file(s) could not "
+            "be removed, media references kept. First: %s",
+            project["id"], project.get("status"), len(failures), failures[0],
+        )
+        raise OSError(
+            f"Could not remove {len(failures)} file(s) for {project['id']}"
+        )
+    LOGGER.info(
+        "Workspace cleanup removed %s (status=%s, %.1f MB)",
+        project["id"], project.get("status"), removed_bytes / (1024 * 1024),
+    )
     db.clear_project_media_refs(project["id"])
     if project.get("status") == "exported":
         db.update_project(project["id"], status="ready")
     return removed_bytes
 
 
+def _project_expired(project: dict[str, Any], cutoff: float) -> bool:
+    """True only for an EXPORTED project older than the retention cutoff.
+
+    v3.0 safety rule, after the 21_ data loss: the old cleanup deleted
+    the workspace of ANY project (ready, paused, failed, never
+    exported) whose folder mtime was older than retention_hours
+    (default 24 h) -- and a project folder's mtime does not move while
+    clips are written inside its tts/ subfolder, so a finished,
+    unexported movie became "expired" a day after its last top-level
+    file changed. Retention now applies ONLY to projects the user has
+    already exported, aged by the project's own updated_at.
+    """
+    if project.get("status") != "exported":
+        return False
+    if _project_is_busy(project["id"]):
+        return False
+    updated = str(project.get("updated_at") or "")
+    try:
+        from datetime import datetime, timezone
+
+        stamp = datetime.strptime(updated, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        ).timestamp()
+    except (TypeError, ValueError):
+        stamp = None
+    if stamp is not None:
+        return stamp < cutoff
+    # No usable timestamp: fall back to the workspace folder mtime,
+    # still only for exported projects.
+    for workspace in _project_workspace_paths(project):
+        try:
+            if workspace.is_dir() and workspace.stat().st_mtime < cutoff:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def cleanup_expired_workspaces() -> dict[str, int]:
     settings = db.get_settings()
     retention_hours = max(1, min(720, int(settings.get("retention_hours") or 24)))
     cutoff = time.time() - retention_hours * 3600
-    projects = {project["id"]: project for project in db.list_projects(limit=10000)}
-    cleaned = bytes_removed = 0
+    projects = db.list_projects(limit=10000)
+    cleaned = bytes_removed = skipped_unexported = 0
     known_paths: set[Path] = set()
-    for project in projects.values():
+    for project in projects:
         for workspace in _project_workspace_paths(project):
             known_paths.add(workspace.resolve())
-            try:
-                if not workspace.is_dir() or workspace.stat().st_mtime >= cutoff or _project_is_busy(project["id"]):
-                    continue
-                bytes_removed += cleanup_project_workspace(project)
-                cleaned += 1
-                break
-            except OSError as exc:
-                LOGGER.warning(
-                    "Skipped expired workspace cleanup %s (%s)",
-                    workspace,
-                    type(exc).__name__,
-                )
-    root = config.temp_dir(settings) / "projects"
-    for folder in root.iterdir() if root.exists() else ():
+        if not _project_expired(project, cutoff):
+            if project.get("status") != "exported":
+                skipped_unexported += 1
+            continue
         try:
-            if folder.resolve() in known_paths or not folder.is_dir() or folder.stat().st_mtime >= cutoff:
-                continue
-            bytes_removed += sum(file.stat().st_size for file in folder.rglob("*") if file.is_file())
-            shutil.rmtree(folder)
+            bytes_removed += cleanup_project_workspace(project)
             cleaned += 1
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             LOGGER.warning(
                 "Skipped expired workspace cleanup %s (%s)",
-                folder,
-                type(exc).__name__,
+                project["id"],
+                exc,
             )
-    return {"cleaned": cleaned, "bytes_removed": bytes_removed}
+    # Orphan folders (no DB row) are NEVER auto-deleted: if the DB row
+    # is gone, those files may be the only copy of a movie. They are
+    # counted and logged; the explicit manual cleanup can remove them.
+    root = config.temp_dir(settings) / "projects"
+    orphans = 0
+    if root.exists():
+        for folder in root.iterdir():
+            try:
+                if folder.is_dir() and folder.resolve() not in known_paths:
+                    orphans += 1
+            except OSError:
+                continue
+    if orphans:
+        LOGGER.info(
+            "Expired-workspace cleanup left %d orphan folder(s) untouched "
+            "(no project row; delete manually if unwanted)",
+            orphans,
+        )
+    return {
+        "cleaned": cleaned,
+        "bytes_removed": bytes_removed,
+        "skipped_unexported": skipped_unexported,
+        "orphans_kept": orphans,
+    }
 
 
 async def _cleanup_loop() -> None:
@@ -348,7 +486,21 @@ def decorate_segment(seg: dict | None) -> dict | None:
     if not seg:
         return seg
     seg = dict(seg)
-    seg["audio_url"] = media_url(seg.get("tts_path"))
+    # v3.0: never hand the UI an audio_url for a clip deleted from disk;
+    # editor counters key off audio_url, so a stale URL lies as "ready".
+    tts_path = seg.get("tts_path")
+    audio_url = media_url(tts_path)
+    if audio_url and tts_path and not str(tts_path).startswith(("http://", "https://")):
+        parts = str(tts_path).replace("\\", "/").lstrip("/").split("/")
+        candidate = None
+        if len(parts) >= 3 and parts[0] == "projects":
+            try:
+                candidate = project_dir(parts[1]).joinpath(*parts[2:])
+            except Exception:
+                candidate = None
+        if candidate is not None and not (candidate.is_file() and candidate.stat().st_size > 0):
+            audio_url = None
+    seg["audio_url"] = audio_url
     seg["locked"] = bool(seg.get("locked"))
     seg["refined"] = bool(seg.get("refined"))
     seg["non_dialogue"] = bool(seg.get("non_dialogue"))
@@ -470,11 +622,26 @@ def _decorate(check: dict[str, Any], fix_km: str, fix_cmd: str) -> dict[str, Any
     return {**check, "fix_km": fix_km, "fix_cmd": fix_cmd}
 
 
-def _local_health_probes(
-    disk_path: Path,
-    needed_bytes: int | None,
-) -> dict[str, Any]:
-    """Run synchronous binary, library, GPU, and disk checks off the event loop."""
+# v3.0: the heavy probes below (ffmpeg/ffprobe/yt-dlp subprocesses,
+# faster-whisper + sklearn + SpeechBrain imports -- SpeechBrain pulls
+# in torch) used to run on EVERY /api/health and EVERY project start,
+# with no cache. On John's 8 GB laptop one probe round can take tens
+# of seconds, so POST /start sat in preflight until the frontend
+# proxy timed out ("error port 8000") and the movie never started,
+# even though /api/health eventually answered fine when idle.
+# Cache the heavy, rarely-changing probes for 2 minutes; disk space
+# (the one value that changes while a movie processes) stays fresh.
+_HEALTH_PROBE_CACHE: dict[str, Any] = {"at": 0.0, "value": None}
+_HEALTH_PROBE_TTL_SECONDS = 120.0
+_HEALTH_PROBE_LOCK = threading.Lock()
+
+
+def _heavy_health_probes() -> dict[str, Any]:
+    now = time.monotonic()
+    with _HEALTH_PROBE_LOCK:
+        cached = _HEALTH_PROBE_CACHE.get("value")
+        if cached is not None and now - float(_HEALTH_PROBE_CACHE["at"]) < _HEALTH_PROBE_TTL_SECONDS:
+            return cached
     ff = media.ffmpeg_ok()
     if ff.get("ok") and ff.get("path"):
         try:
@@ -490,13 +657,27 @@ def _local_health_probes(
         except Exception:
             ff["libass"] = None
             ff["harfbuzz"] = None
-    fp = media.ffprobe_ok()
-    yt = media.ytdlp_status()
-    stt = stt_provider.import_status()
-    stt_cuda = stt_provider.cuda_runtime_status()
-    diarization_ready = diarize_pipeline.available()
-    edge_tts_ready = tts_edge.available()
-    hw = hardware()
+    value = {
+        "ff": ff,
+        "fp": media.ffprobe_ok(),
+        "yt": media.ytdlp_status(),
+        "stt": stt_provider.import_status(),
+        "stt_cuda": stt_provider.cuda_runtime_status(),
+        "diarization_ready": diarize_pipeline.available(),
+        "edge_tts_ready": tts_edge.available(),
+        "hw": hardware(),
+    }
+    with _HEALTH_PROBE_LOCK:
+        _HEALTH_PROBE_CACHE.update(at=time.monotonic(), value=value)
+    return value
+
+
+def _local_health_probes(
+    disk_path: Path,
+    needed_bytes: int | None,
+) -> dict[str, Any]:
+    """Run synchronous binary, library, GPU, and disk checks off the event loop."""
+    probes = dict(_heavy_health_probes())
     disk_ok = needed_bytes is None
     disk_free_bytes = 0
     try:
@@ -506,19 +687,12 @@ def _local_health_probes(
         disk_ok = needed_bytes is None or disk.free >= needed_bytes
     except OSError:
         disk_gb = 0.0
-    return {
-        "ff": ff,
-        "fp": fp,
-        "yt": yt,
-        "stt": stt,
-        "stt_cuda": stt_cuda,
-        "diarization_ready": diarization_ready,
-        "edge_tts_ready": edge_tts_ready,
-        "hw": hw,
-        "disk_ok": disk_ok,
-        "disk_free_bytes": disk_free_bytes,
-        "disk_gb": disk_gb,
-    }
+    probes.update(
+        disk_ok=disk_ok,
+        disk_free_bytes=disk_free_bytes,
+        disk_gb=disk_gb,
+    )
+    return probes
 
 
 async def _health_data(
@@ -690,7 +864,9 @@ async def _project_start_health(project: dict[str, Any]) -> dict[str, Any]:
     meta = _json_dict(project.get("source_meta"))
     needed_bytes = estimate_workspace_bytes(meta.get("size_mb"), project.get("duration"))
     actual_workspace = project_dir(project["id"])
-    temp_path = ensure_writable_directory(actual_workspace.parent.parent)
+    temp_path = await asyncio.to_thread(
+        ensure_writable_directory, actual_workspace.parent.parent
+    )
     health_data = await _health_data(temp_path, needed_bytes=needed_bytes)
     failures = health_data.get("start_blockers") or []
     if (
@@ -853,9 +1029,16 @@ def create_storage_folder(body: CreateStorageFolderBody) -> dict[str, Any]:
 
 @app.post("/api/cleanup")
 def cleanup_now() -> dict[str, Any]:
+    """Manual cleanup: EXPORTED projects + orphan folders only.
+
+    v3.0: this button used to delete the workspace of every project,
+    exported or not -- one click could erase a finished unexported
+    movie's source, background and voice clips. Unexported projects
+    are now always skipped and counted in the reply.
+    """
     settings = db.get_settings()
     projects = {project["id"]: project for project in db.list_projects(limit=10000)}
-    cleaned = bytes_removed = skipped_running = 0
+    cleaned = bytes_removed = skipped_running = skipped_unexported = 0
     known_paths: set[Path] = set()
     for project in projects.values():
         paths = _project_workspace_paths(project)
@@ -864,6 +1047,9 @@ def cleanup_now() -> dict[str, Any]:
             continue
         if _project_is_busy(project["id"]):
             skipped_running += 1
+            continue
+        if project.get("status") != "exported":
+            skipped_unexported += 1
             continue
         try:
             bytes_removed += cleanup_project_workspace(project)
@@ -878,16 +1064,28 @@ def cleanup_now() -> dict[str, Any]:
                 continue
             try:
                 bytes_removed += sum(file.stat().st_size for file in folder.rglob("*") if file.is_file())
-                shutil.rmtree(folder)
+                errors = _rmtree_collect_errors(folder)
+                if errors:
+                    raise OSError(errors[0])
                 cleaned += 1
             except OSError as exc:
                 LOGGER.exception("Unable to clean orphan workspace %s", folder)
                 raise HTTPException(status_code=500, detail="មិនអាចសម្អាតឯកសារបណ្ដោះអាសន្នបានទេ។ សូមពិនិត្យ log ក្នុង backend terminal។") from exc
-    return {"ok": True, "cleaned": cleaned, "bytes_removed": bytes_removed, "skipped_running": skipped_running}
+    return {
+        "ok": True,
+        "cleaned": cleaned,
+        "bytes_removed": bytes_removed,
+        "skipped_running": skipped_running,
+        "skipped_unexported": skipped_unexported,
+        "message_km": (
+            f"បានសម្អាត {cleaned} គម្រោងដែលបាននាំចេញរួច។ "
+            f"បានរំលង {skipped_unexported} គម្រោងដែលមិនទាន់នាំចេញ (ឯកសារនៅដដែល)។"
+        ),
+    }
 
 
 @app.post("/api/projects/{project_id}/cleanup")
-def cleanup_one_project(project_id: str) -> dict[str, Any]:
+def cleanup_one_project(project_id: str, confirm: bool = False) -> dict[str, Any]:
     if not PROJECT_ID_RE.fullmatch(project_id):
         raise HTTPException(status_code=404, detail="Project not found")
     project = db.get_project(project_id)
@@ -895,6 +1093,20 @@ def cleanup_one_project(project_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Project not found")
     if _project_is_busy(project_id):
         raise HTTPException(status_code=409, detail="This project is processing, exporting, or being downloaded")
+    if project.get("status") != "exported" and not confirm:
+        # Guard the exact 21_ loss: deleting the workspace of a movie
+        # that was never exported destroys its source/background/voice.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "UNEXPORTED_PROJECT",
+                "message": (
+                    "គម្រោងនេះមិនទាន់បាននាំចេញទេ។ ការសម្អាតនឹងលុបវីដេអូដើម "
+                    "សំឡេងផ្ទៃខាងក្រោយ និងសំឡេងខ្មែរទាំងអស់។ "
+                    "សូមនាំចេញជាមុន ឬបញ្ជាក់ថាអ្នកពិតជាចង់លុប។"
+                ),
+            },
+        )
     try:
         removed = cleanup_project_workspace(project)
     except OSError as exc:
@@ -1067,7 +1279,10 @@ async def create_project(
                     written += len(chunk)
                     if max_bytes is not None and written > max_bytes:
                         raise ValueError(f"Upload exceeds the configured {max_source_mb} MB limit.")
-                    handle.write(chunk)
+                    # v3.0: a synchronous write per MB on the event loop
+                    # froze every other request (health, polling) for
+                    # the whole upload of a movie-sized file.
+                    await asyncio.to_thread(handle.write, chunk)
             size_mb = target.stat().st_size / (1024 * 1024)
         except Exception as exc:
             db.delete_project(pid)
@@ -1154,43 +1369,110 @@ class ContinueBody(BaseModel):
 
 @app.post("/api/projects/{project_id}/start")
 async def start_project(project_id: str, body: StartBody | None = None) -> dict[str, Any]:
-    project = db.get_project(project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោងនេះទេ")
-    cooldown = jobs.cooldown_remaining(project_id)
-    if cooldown:
-        raise HTTPException(status_code=429, detail=f"AI provider cooldown active; retry in {cooldown} seconds.")
-    health_data = await _project_start_health(project)
-    failures = health_data.get("start_blockers") or []
-    if failures:
-        names = " · ".join(str(item.get("key")) for item in failures)
+    """Queue a project and answer fast (v3.0).
+
+    The old handler ran the full health probe round (subprocesses +
+    SpeechBrain/torch imports, uncached), then router.dispatch_once()
+    synchronously on the event loop -- including jobs.detect_device()
+    importing torch -- before answering. On John's laptop that took
+    longer than the frontend proxy timeout, so Start always showed
+    "error port 8000" and the movie never processed, while /api/health
+    (given unlimited time) passed. Now: cached probes, enqueue +
+    dispatch in a worker thread, structured Khmer errors, and the
+    dispatcher starts the job in the background either way.
+    """
+    try:
+        project = db.get_project(project_id)
+        if not project:
+            raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោងនេះទេ")
+        cooldown = jobs.cooldown_remaining(project_id)
+        if cooldown:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "PROVIDER_COOLDOWN",
+                    "message": f"AI provider កំពុងសម្រាកក្រោយដល់កំណត់ quota។ សូមរង់ចាំប្រហែល {cooldown} វិនាទី រួចចុចចាប់ផ្តើមម្ដងទៀត។",
+                    "retry_after_seconds": cooldown,
+                },
+            )
+        health_data = await _project_start_health(project)
+        failures = health_data.get("start_blockers") or []
+        if failures:
+            names = " · ".join(str(item.get("key")) for item in failures)
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PREFLIGHT_FAILED",
+                    "message": f"ម៉ាស៊ីនមិនទាន់រួចរាល់ទេ ({names})។ សូមដោះស្រាយក្នុង Settings រួចព្យាយាមម្តងទៀត។",
+                    "checks": failures,
+                },
+            )
+        test_seconds = float(body.test_seconds or 0) if body else 0.0
+        speed_preset = (body.speed_preset if body else "balanced").lower()
+        if speed_preset not in {"fast", "balanced", "quality"}:
+            raise HTTPException(status_code=422, detail="ល្បឿនដំណើរការមិនត្រឹមត្រូវទេ")
+        db.update_project(project_id, speed_preset=speed_preset)
+        if test_seconds > 0:
+            db.update_project(project_id, test_seconds=test_seconds, test_done=0)
+            jobs.reset_from(project_id, "stt")
+
+        def _enqueue_and_dispatch() -> dict[str, Any]:
+            result = router.enqueue(project_id)
+            if not result.get("running"):
+                # Start immediately when a slot is free; the 5s
+                # dispatcher tick is the safety net either way.
+                router.dispatch_once()
+            return result
+
+        enqueue_result = await asyncio.to_thread(_enqueue_and_dispatch)
+        if enqueue_result.get("running"):
+            return {"ok": False, "status": "already-running"}
+        return {
+            "ok": True,
+            "status": "queued",
+            "position": enqueue_result.get("position", 1),
+            "device": router.device(),
+            "llm_pending": bool((health_data.get("llm_blocker") or {}).get("key")),
+            "llm_blocker": health_data.get("llm_blocker"),
+            "test_seconds": test_seconds,
+            "speed_preset": speed_preset,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.exception("Start failed for project %s", project_id)
         raise HTTPException(
-            status_code=409,
+            status_code=500,
             detail={
-                "code": "PREFLIGHT_FAILED",
-                "message": f"ម៉ាស៊ីនមិនទាន់រួចរាល់ទេ ({names})។ សូមដោះស្រាយក្នុង Settings រួចព្យាយាមម្តងទៀត។",
-                "checks": failures,
+                "code": "START_FAILED",
+                "message": "មិនអាចចាប់ផ្តើមដំណើរការបានទេ។ សូមព្យាយាមម្ដងទៀត — ប្រសិនបើនៅតែបរាជ័យ សូមមើល log ក្នុង backend terminal។",
             },
-        )
-    test_seconds = float(body.test_seconds or 0) if body else 0.0
-    speed_preset = (body.speed_preset if body else "balanced").lower()
-    if speed_preset not in {"fast", "balanced", "quality"}:
-        raise HTTPException(status_code=422, detail="ល្បឿនដំណើរការមិនត្រឹមត្រូវទេ")
-    db.update_project(project_id, speed_preset=speed_preset)
-    if test_seconds > 0:
-        db.update_project(project_id, test_seconds=test_seconds, test_done=0)
-        jobs.reset_from(project_id, "stt")
-    started = jobs.start(project_id)
-    if not started:
-        return {"ok": False, "status": "already-running"}
+        ) from exc
+
+
+@app.get("/api/router/status")
+def router_status() -> dict[str, Any]:
+    """Job router status: running list, queued list, cap, and device."""
+    return router.get_status()
+
+
+@app.get("/api/router/queue")
+def router_queue() -> dict[str, Any]:
+    """Job router queue: rows with project info, active first."""
     return {
-        "ok": True,
-        "status": "queued",
-        "llm_pending": bool((health_data.get("llm_blocker") or {}).get("key")),
-        "llm_blocker": health_data.get("llm_blocker"),
-        "test_seconds": test_seconds,
-        "speed_preset": speed_preset,
+        "queue": router.list_queue(),
+        "max_concurrent": router.max_concurrent(),
+        "device": router.device(),
     }
+
+
+@app.post("/api/router/cancel/{project_id}")
+def router_cancel(project_id: str) -> dict[str, Any]:
+    """Cancel a queued or running job through the router."""
+    if not db.get_project(project_id):
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោងនេះទេ")
+    cancelled = router.cancel(project_id)
+    return {"ok": cancelled, "project_id": project_id}
 
 
 @app.post("/api/projects/{project_id}/resume")
@@ -1656,6 +1938,96 @@ async def refine_all(project_id: str, body: RefineBody) -> dict[str, Any]:
     }
 
 
+
+# --------------------------------------------------------------------------- #
+# Voice-file honesty (v3.0)
+#
+# Coverage used to be computed from DB text only: project 21_ showed
+# coverage 1.0 / missing 0 while its source, background and ~3262 of
+# 4350 voice clips were gone from disk. These helpers check the real
+# files. Path resolution is done ONCE per project (the old
+# _missing_audio_segments called resolve_media_file() per segment,
+# which does two DB queries + a mkdir per call -- 4635 segments meant
+# ~10000 DB round-trips inside the export gate).
+# --------------------------------------------------------------------------- #
+def _segment_clip_candidates(project_id: str, seg: dict) -> list[Path]:
+    """Files that could hold this segment's voice, best first.
+
+    Includes the conventional tts/seg_<idx>.wav|mp3 even when the DB
+    reference was cleared (cleanup) -- those clips still exist on disk
+    for 21_ and must be counted/adopted, not regenerated.
+    """
+    root = project_dir(project_id)
+    candidates: list[Path] = []
+    tts_path = seg.get("tts_path")
+    if tts_path:
+        raw = Path(str(tts_path).replace("\\", "/"))
+        if raw.is_absolute():
+            candidates.append(raw)
+        else:
+            parts = raw.parts
+            if len(parts) >= 3 and parts[0] == "projects" and parts[1] == project_id:
+                candidates.append(root.joinpath(*parts[2:]))
+            else:
+                candidates.append(root / raw)
+    idx = seg.get("idx")
+    if idx is not None:
+        for ext in (".wav", ".mp3"):
+            candidate = root / "tts" / f"seg_{idx}{ext}"
+            if candidate not in candidates:
+                candidates.append(candidate)
+    return candidates
+
+
+def _voice_file_present(project_id: str, seg: dict) -> Path | None:
+    """Existing non-empty voice file for a segment (stat only, fast)."""
+    for candidate in _segment_clip_candidates(project_id, seg):
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _voice_coverage(project_id: str, segments: list[dict]) -> dict[str, Any]:
+    """Real on-disk voice/source/background presence for the UI + gate."""
+    project = db.get_project(project_id) or {}
+    spoken = [
+        seg for seg in segments
+        if not seg.get("non_dialogue") and (seg.get("text_km_final") or "").strip()
+    ]
+    missing_lines: list[int] = []
+    adoptable = 0
+    for seg in spoken:
+        present = _voice_file_present(project_id, seg)
+        if present is None:
+            missing_lines.append(_safe_int(seg.get("idx")) + 1)
+        elif not seg.get("tts_path"):
+            adoptable += 1
+    root = project_dir(project_id)
+    source_rel = project.get("source_path")
+    source_present = bool(
+        source_rel and (root / str(source_rel)).is_file()
+        and (root / str(source_rel)).stat().st_size > 0
+    ) or any(
+        path.is_file() and path.stat().st_size > 0
+        for path in root.glob("source.*")
+        if not path.name.endswith((".part", ".ytdl"))
+    )
+    background = root / "audio" / "background.wav"
+    background_present = background.is_file() and background.stat().st_size > 0
+    return {
+        "voice_total": len(spoken),
+        "voice_present": len(spoken) - len(missing_lines),
+        "voice_missing": len(missing_lines),
+        "voice_missing_line_numbers": missing_lines[:100],
+        "voice_adoptable": adoptable,
+        "source_present": source_present,
+        "background_present": background_present,
+    }
+
+
 @app.get("/api/projects/{project_id}/coverage")
 def project_coverage(project_id: str) -> dict[str, Any]:
     if not db.get_project(project_id):
@@ -1670,19 +2042,34 @@ def project_coverage(project_id: str) -> dict[str, Any]:
         missing = sum(1 for s in spoken if not valid_khmer(s.get("text_km_final")))
         flags = db.get_flags(project_id)
         translation_issues = translation_issue_count(flags, spoken)
+        # v3.0: real files, not just DB text. A project whose voice
+        # clips / source were deleted can no longer claim 100%.
+        voice = _voice_coverage(project_id, segments)
+    except HTTPException:
+        raise
     except Exception as exc:
         LOGGER.exception("Coverage check failed for project %s", project_id)
         raise HTTPException(
             status_code=503,
             detail="មិនអាចផ្ទៀងផ្ទាត់ការត្រៀមនាំចេញបានទេ។ សូមព្យាយាមម្ដងទៀត។",
         ) from exc
+    blocking = bool(
+        require_coverage
+        and (
+            missing
+            or translation_issues
+            or voice["voice_missing"]
+            or (segments and not voice["source_present"])
+        )
+    )
     return {
         "coverage": coverage,
         "missing": missing,
         "total": len(spoken),
         "flags": flags,
         "translation_issues": translation_issues,
-        "blocking": bool(require_coverage and (missing or translation_issues)),
+        "blocking": blocking,
+        **voice,
     }
 
 
@@ -1708,14 +2095,38 @@ def project_copyright_check(project_id: str) -> dict[str, Any]:
     }
 
 
+class RepairBody(BaseModel):
+    # Retry only these segments (e.g. the failed_segment_ids from a
+    # previous repair result) instead of re-reviewing every flag.
+    segment_ids: list[int] | None = None
+    retry_failed_only: bool = False
+
+
 @app.post("/api/projects/{project_id}/repair-translation-issues")
-async def repair_translation_issues(project_id: str) -> dict[str, Any]:
-    """Review flagged dialogue, fix clear translation errors, then resume media work."""
-    return await _repair_flagged_segments(project_id, start_reprocess=True)
+async def repair_translation_issues(
+    project_id: str, body: RepairBody | None = None
+) -> dict[str, Any]:
+    """Review flagged dialogue, fix clear translation errors, then resume media work.
+
+    v3.0: per-batch resilience lives in review_flagged_segments -- one
+    bad AI reply no longer aborts the whole repair with a bare 500 and
+    saves nothing. The reply is structured: fixed / remaining /
+    failed_batches / needs_human_line_numbers, and failed batches can
+    be retried alone via {"segment_ids": [...]}.
+    """
+    only_ids = None
+    if body and body.segment_ids:
+        only_ids = [int(sid) for sid in body.segment_ids]
+    return await _repair_flagged_segments(
+        project_id, start_reprocess=True, only_segment_ids=only_ids
+    )
 
 
 async def _repair_flagged_segments(
-    project_id: str, *, start_reprocess: bool = True
+    project_id: str,
+    *,
+    start_reprocess: bool = True,
+    only_segment_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Review flagged dialogue and fix clear translation errors.
 
@@ -1723,12 +2134,6 @@ async def _repair_flagged_segments(
     ``start_reprocess`` is False (export auto-fix), the caller regenerates
     the voice itself instead of starting the pipeline, because the export
     runs on a worker thread with no event loop to own the pipeline task.
-
-    The review itself lives in pipeline.verify.review_flagged_segments, so
-    the Repair button, export auto-fix and the pipeline auto-repair loop
-    all ask the AI the same way and all remember its answers: a line the
-    AI already declared "needs a human" is never re-asked until a human
-    edits its text.
     """
     project = db.get_project(project_id)
     if not project:
@@ -1740,26 +2145,27 @@ async def _repair_flagged_segments(
     if not llm_provider.is_live(settings):
         raise HTTPException(
             status_code=409,
-            detail="សូមភ្ជាប់ AI provider និង API key មុនពេលជួសជុលប្រយោគ",
+            detail={
+                "code": "LLM_NOT_CONNECTED",
+                "message": "សូមភ្ជាប់ AI provider និង API key មុនពេលជួសជុលប្រយោគ (Settings → AI provider → Test connection)។",
+            },
         )
 
     try:
-        result = await review_flagged_segments(project_id, settings)
-    except (LLMError, ValueError) as exc:
-        # The AI call itself failed: nothing was changed. Fail fast instead
-        # of repeating slow network retries on a disconnected provider.
-        logging.warning(
-            "Translation repair review failed for project %s (%s)",
-            project_id,
-            type(exc).__name__,
+        result = await review_flagged_segments(
+            project_id, settings, only_segment_ids=only_segment_ids
         )
+    except Exception as exc:
+        # review_flagged_segments itself no longer raises for a bad
+        # batch/provider error; this is only for unexpected failures.
+        LOGGER.exception("Translation repair failed for project %s", project_id)
         raise HTTPException(
             status_code=503,
-            detail=(
-                "ការតភ្ជាប់ AI បរាជ័យ។ មិនមានប្រយោគណាមួយត្រូវបានកែប្រែទេ។ "
-                "សូមពិនិត្យ Settings → Test connection រួចព្យាយាមជួសជុលម្ដងទៀត។"
-            ),
-        ) from None
+            detail={
+                "code": "REPAIR_FAILED",
+                "message": "ការជួសជុលដោយ AI បរាជ័យ។ ប្រយោគដែលបានកែរួចត្រូវបានរក្សាទុក។ សូមព្យាយាមម្ដងទៀត។",
+            },
+        ) from exc
 
     changed_ids = result.get("changed_ids") or []
     reprocess_started = False
@@ -1769,18 +2175,24 @@ async def _repair_flagged_segments(
             db.update_project(project_id, status="ready", export_path=None, error=None)
             jobs.reset_from(project_id, "tts")
             reprocess_started = jobs.start(project_id, resume=True)
-        except Exception as exc:
-            # The repair itself is saved; only the TTS restart failed, so
-            # report success with a clear next step instead of a bare 500.
+        except Exception:
             LOGGER.exception("Translation repair could not restart TTS for project %s", project_id)
             reprocess_error = "ការជួសជុលបានរក្សាទុក ប៉ុន្តែការចាប់ផ្តើមបង្កើតសំឡេងឡើងវិញបរាជ័យ។ សូមចុច Resume នៅទំព័រ Processing។"
 
+    failed_batches = result.get("failed_batches") or []
     return {
-        "ok": True,
+        "ok": bool(result.get("ok", True)),
         "reviewed": result.get("reviewed", 0),
         "changed": result.get("changed", 0),
         "locked": result.get("locked", 0),
         "remaining": result.get("remaining", 0),
+        "fixed": result.get("fixed") or [],
+        "fixed_line_numbers": result.get("fixed_line_numbers") or [],
+        "failed_batches": failed_batches,
+        "failed_segment_ids": result.get("failed_segment_ids") or [],
+        "needs_human": result.get("needs_human") or [],
+        "needs_human_line_numbers": result.get("needs_human_line_numbers") or [],
+        "error_km": result.get("error_km"),
         "reprocess_started": reprocess_started,
         "reprocess_error": reprocess_error,
         "coverage": result.get("coverage", 0.0),
@@ -1789,8 +2201,10 @@ async def _repair_flagged_segments(
             "passed": result.get("passed") or [],
             "needs_human": result.get("needs_human") or [],
             "skipped": result.get("skipped") or 0,
+            "failed_batches": failed_batches,
         },
     }
+
 
 @app.post("/api/projects/{project_id}/verify")
 async def verify_project(project_id: str) -> dict[str, Any]:
@@ -1821,6 +2235,378 @@ async def verify_project(project_id: str) -> dict[str, Any]:
         "flags": db.get_flags(project_id),
         "total": len(segments),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Recovery (v3.0): re-link a source video + regenerate ONLY missing voice
+#
+# Built for project 21_ (prj_352e664d7e): script/timing/speakers intact
+# in SQLite, source + background deleted, 1088 of 4350 voice clips left
+# on disk with their DB references cleared. Recovery must preserve the
+# script, adopt every clip that still exists, and synthesise only the
+# lines that are truly missing -- never restart the movie from zero.
+# --------------------------------------------------------------------------- #
+_RECOVERY_JOBS: dict[str, dict[str, Any]] = {}
+_RECOVERY_LOCK = threading.Lock()
+
+
+def _voice_recovery_plan(project_id: str, segments: list[dict]) -> dict[str, Any]:
+    """Classify dialogue lines: ready / adoptable / missing-or-silent.
+
+    Pure selection (no synthesis, no DB writes) so it is unit-testable
+    and the UI can show honest counts before anything runs.
+    """
+    ready: list[dict] = []
+    adoptable: list[tuple[dict, Path]] = []
+    missing: list[dict] = []
+    for seg in segments:
+        if seg.get("non_dialogue"):
+            continue
+        if not (seg.get("text_km_final") or "").strip():
+            continue
+        present = _voice_file_present(project_id, seg)
+        if present is not None and _clip_has_voice(present):
+            if seg.get("tts_path") and seg.get("tts_status") == "ready":
+                ready.append(seg)
+            else:
+                adoptable.append((seg, present))
+        else:
+            missing.append(seg)
+    return {"ready": ready, "adoptable": adoptable, "missing": missing}
+
+
+def _adopt_existing_clips(project_id: str, adoptable: list[tuple[dict, Path]]) -> int:
+    """Re-link on-disk clips into the DB (tts_path/status/duration)."""
+    adopted = 0
+    root = project_dir(project_id).parent.parent
+    for seg, clip in adoptable:
+        try:
+            rel = clip.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            rel = f"projects/{project_id}/tts/{clip.name}"
+        duration = seg.get("tts_duration") or media.clip_duration(clip)
+        db.update_segment(
+            seg["id"], tts_path=rel, tts_duration=duration, tts_status="ready"
+        )
+        seg["tts_path"] = rel
+        seg["tts_duration"] = duration
+        seg["tts_status"] = "ready"
+        adopted += 1
+    return adopted
+
+
+async def _run_voice_recovery(project_id: str) -> None:
+    """Adopt existing clips, then synthesise ONLY the missing ones.
+
+    Resumable by construction: every run re-scans the disk, so lines
+    already adopted/generated are skipped and a rate-limit pause or
+    backend restart loses nothing.
+    """
+    with _RECOVERY_LOCK:
+        job = _RECOVERY_JOBS.setdefault(project_id, {})
+        job.update(status="running", phase="scanning", error_km=None)
+    try:
+        project = db.get_project(project_id)
+        if not project:
+            raise ValueError("រកមិនឃើញគម្រោង")
+        segments = db.get_segments(project_id)
+        plan = await asyncio.to_thread(_voice_recovery_plan, project_id, segments)
+        adopted = await asyncio.to_thread(
+            _adopt_existing_clips, project_id, plan["adoptable"]
+        )
+        missing = plan["missing"]
+        with _RECOVERY_LOCK:
+            job.update(
+                phase="synthesizing",
+                total_dialogue=len(plan["ready"]) + len(plan["adoptable"]) + len(missing),
+                already_ready=len(plan["ready"]),
+                adopted=adopted,
+                missing_total=len(missing),
+                generated=0,
+                failed=0,
+                failed_line_numbers=[],
+            )
+        settings = db.get_settings()
+        speakers = {s["id"]: s for s in db.get_speakers(project_id)}
+        semaphore = asyncio.Semaphore(4)
+
+        async def _one(seg: dict) -> None:
+            async with semaphore:
+                speaker = speakers.get(seg.get("speaker_id") or "", {})
+                voice = _voice_for_speaker(speaker, settings)
+                preset = speaker.get("preset") or "adult"
+                try:
+                    path, duration = await synthesize_one(
+                        project_id, seg, voice, preset, settings
+                    )
+                    if not path:
+                        raise TTSError("មិនមានសំឡេងត្រូវបានបង្កើតទេ", kind="invalid")
+                    db.update_segment(
+                        seg["id"],
+                        tts_path=path,
+                        tts_duration=duration,
+                        tts_status="ready",
+                    )
+                    with _RECOVERY_LOCK:
+                        job["generated"] = int(job.get("generated") or 0) + 1
+                except Exception as exc:
+                    LOGGER.warning(
+                        "Voice recovery failed for %s line %s (%s)",
+                        project_id, _safe_int(seg.get("idx")) + 1,
+                        type(exc).__name__,
+                    )
+                    with _RECOVERY_LOCK:
+                        job["failed"] = int(job.get("failed") or 0) + 1
+                        lines = job.setdefault("failed_line_numbers", [])
+                        if len(lines) < 100:
+                            lines.append(_safe_int(seg.get("idx")) + 1)
+                    if isinstance(exc, TTSRateLimitError):
+                        raise
+
+        # Gather in waves so a rate-limit stops new work instead of
+        # burning every remaining line against a dead quota.
+        wave = 32
+        for offset in range(0, len(missing), wave):
+            results = await asyncio.gather(
+                *(_one(seg) for seg in missing[offset : offset + wave]),
+                return_exceptions=True,
+            )
+            if any(isinstance(r, TTSRateLimitError) for r in results):
+                with _RECOVERY_LOCK:
+                    job.update(
+                        status="paused",
+                        phase="rate_limited",
+                        error_km="Edge TTS quota/rate limit អស់ហើយ។ សំឡេងដែលបង្កើតរួចត្រូវបានរក្សាទុក — ចុចបង្កើតសំឡេងដែលខ្វះម្ដងទៀតក្រោយរង់ចាំមួយសន្ទុះ វានឹងបន្តតែប្រយោគដែលនៅខ្វះ។",
+                    )
+                return
+        with _RECOVERY_LOCK:
+            job.update(status="done", phase="done")
+    except Exception as exc:
+        LOGGER.exception("Voice recovery failed for %s", project_id)
+        with _RECOVERY_LOCK:
+            job.update(
+                status="failed",
+                phase="failed",
+                error_km=f"ការបង្កើតសំឡេងដែលខ្វះបរាជ័យ៖ {exc}",
+            )
+
+
+class RecoverVoiceBody(BaseModel):
+    dry_run: bool = False
+
+
+@app.post("/api/projects/{project_id}/recover-voice")
+async def recover_voice(
+    project_id: str, body: RecoverVoiceBody | None = None
+) -> dict[str, Any]:
+    """Adopt surviving clips + regenerate ONLY missing/zero/silent voice."""
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    if jobs.is_running(project_id):
+        raise HTTPException(
+            status_code=409,
+            detail="គម្រោងកំពុងដំណើរការ សូមរង់ចាំឱ្យចប់សិន",
+        )
+    segments = db.get_segments(project_id)
+    plan = await asyncio.to_thread(_voice_recovery_plan, project_id, segments)
+    summary = {
+        "ok": True,
+        "total_dialogue": len(plan["ready"]) + len(plan["adoptable"]) + len(plan["missing"]),
+        "already_ready": len(plan["ready"]),
+        "adoptable": len(plan["adoptable"]),
+        "missing": len(plan["missing"]),
+        "missing_line_numbers": [
+            _safe_int(seg.get("idx")) + 1 for seg in plan["missing"][:100]
+        ],
+    }
+    if body and body.dry_run:
+        return {**summary, "status": "dry_run"}
+    with _RECOVERY_LOCK:
+        existing = _RECOVERY_JOBS.get(project_id) or {}
+        if existing.get("status") == "running":
+            return {**summary, "status": "already-running", "job": dict(existing)}
+        _RECOVERY_JOBS[project_id] = {"status": "queued", "phase": "queued"}
+    task = asyncio.create_task(_run_voice_recovery(project_id))
+    with _RECOVERY_LOCK:
+        _RECOVERY_JOBS[project_id]["_task"] = task
+    return {**summary, "status": "started"}
+
+
+@app.get("/api/projects/{project_id}/recover-voice/status")
+def recover_voice_status(project_id: str) -> dict[str, Any]:
+    if not db.get_project(project_id):
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    with _RECOVERY_LOCK:
+        job = dict(_RECOVERY_JOBS.get(project_id) or {"status": "idle"})
+    job.pop("_task", None)
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/projects/{project_id}/relink-source")
+async def relink_source(
+    project_id: str,
+    file: UploadFile = File(...),
+    force: bool = Form(False),
+) -> dict[str, Any]:
+    """Re-upload the source video for an EXISTING project.
+
+    Script, timing, speakers and voice clips are untouched. The new
+    file's duration is checked against the project's known duration;
+    a mismatch is refused (409, nothing overwritten) unless force=true,
+    so the wrong movie can never silently replace the right one.
+    """
+    force = force is True  # Form(False) default when called directly
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    if jobs.is_running(project_id) or _project_is_busy(project_id):
+        raise HTTPException(
+            status_code=409,
+            detail="គម្រោងកំពុងដំណើរការ សូមរង់ចាំឱ្យចប់សិន",
+        )
+    ext = Path(file.filename or "source.mp4").suffix or ".mp4"
+    folder = project_dir(project_id)
+    temporary = folder / f"source.relink.tmp{ext}"
+    target = folder / f"source{ext}"
+    try:
+        max_source_mb = int(db.get_settings().get("max_source_mb", 4096))
+        max_bytes = max_source_mb * 1024 * 1024 if max_source_mb > 0 else None
+        written = 0
+        with temporary.open("wb") as handle:
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if max_bytes is not None and written > max_bytes:
+                    raise ValueError(
+                        f"Upload exceeds the configured {max_source_mb} MB limit."
+                    )
+                await asyncio.to_thread(handle.write, chunk)
+    except Exception as exc:
+        temporary.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400, detail=f"មិនអាចរក្សាទុកឯកសារ: {exc}"
+        ) from exc
+    info = await asyncio.to_thread(media.probe, temporary)
+    duration = float((info or {}).get("duration") or 0)
+    expected = float(project.get("duration") or 0)
+    if duration <= 0:
+        temporary.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "UNREADABLE_VIDEO",
+                "message": "មិនអាចអានរយៈពេលវីដេអូនេះបានទេ។ សូមពិនិត្យថាវាជាឯកសារវីដេអូត្រឹមត្រូវ។",
+            },
+        )
+    tolerance = max(5.0, expected * 0.02)
+    if expected > 0 and abs(duration - expected) > tolerance and not force:
+        temporary.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "DURATION_MISMATCH",
+                "message": (
+                    f"វីដេអូនេះមានរយៈពេល {duration:.0f} វិនាទី ប៉ុន្តែគម្រោងត្រូវការ "
+                    f"{expected:.0f} វិនាទី។ វាអាចជាវីដេអូខុស។ "
+                    "ប្រសិនបើត្រឹមត្រូវ សូមបញ្ជាក់បង្ខំ (force)។"
+                ),
+                "duration": duration,
+                "expected_duration": expected,
+            },
+        )
+    os.replace(temporary, target)
+    meta = _json_dict(project.get("source_meta"))
+    meta["size_mb"] = target.stat().st_size / (1024 * 1024)
+    updates: dict[str, Any] = {
+        "source_path": target.name,
+        "source_meta": meta,
+        "error": None,
+    }
+    if expected <= 0:
+        updates["duration"] = round(duration, 3)
+    if project.get("status") in {"exported", "failed"}:
+        updates["status"] = "ready"
+        updates["export_path"] = None
+    db.update_project(project_id, **updates)
+    background = folder / "audio" / "background.wav"
+    background_present = background.is_file() and background.stat().st_size > 0
+    return {
+        "ok": True,
+        "source_path": target.name,
+        "duration": duration,
+        "expected_duration": expected or duration,
+        "background_present": background_present,
+        "background_needed": not background_present,
+        "next_step_km": (
+            "បានភ្ជាប់វីដេអូដើមឡើងវិញ។ សំឡេងផ្ទៃខាងក្រោយនៅមាន — "
+            "អាចបង្កើតសំឡេងដែលខ្វះ រួចនាំចេញបាន។"
+            if background_present
+            else "បានភ្ជាប់វីដេអូដើមឡើងវិញ។ នៅខ្វះសំឡេងផ្ទៃខាងក្រោយ — "
+            "សូមចុចបង្កើតសំឡេងផ្ទៃខាងក្រោយឡើងវិញ (Separate) មុននាំចេញ។"
+        ),
+    }
+
+
+@app.post("/api/projects/{project_id}/regenerate-background")
+async def regenerate_background(project_id: str) -> dict[str, Any]:
+    """Re-run ONLY the Separate stage to rebuild audio/background.wav."""
+    project = db.get_project(project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="រកមិនឃើញគម្រោង")
+    if jobs.is_running(project_id):
+        raise HTTPException(
+            status_code=409, detail="គម្រោងកំពុងដំណើរការ សូមរង់ចាំឱ្យចប់សិន"
+        )
+    source = _source_file(project)
+    if source is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SOURCE_MISSING",
+                "message": "រកមិនឃើញវីដេអូដើមទេ។ សូមភ្ជាប់វីដេអូដើមឡើងវិញជាមុនសិន។",
+            },
+        )
+    with _RECOVERY_LOCK:
+        existing = _RECOVERY_JOBS.get(project_id) or {}
+        if existing.get("status") == "running":
+            return {"ok": True, "status": "already-running"}
+        _RECOVERY_JOBS[project_id] = {
+            "status": "running", "phase": "separate", "error_km": None,
+        }
+
+    async def _run() -> None:
+        from pipeline import separate as separate_pipeline
+
+        async def _report(pct: float, **kwargs: Any) -> None:
+            with _RECOVERY_LOCK:
+                job = _RECOVERY_JOBS.get(project_id)
+                if job is not None:
+                    job["separate_pct"] = round(float(pct), 1)
+
+        try:
+            fresh = db.get_project(project_id) or project
+            await separate_pipeline.run(fresh, _report)
+            background = project_dir(project_id) / "audio" / "background.wav"
+            ok = background.is_file() and background.stat().st_size > 0
+            with _RECOVERY_LOCK:
+                _RECOVERY_JOBS[project_id].update(
+                    status="done" if ok else "failed",
+                    phase="separate_done" if ok else "separate_failed",
+                    background_present=ok,
+                    error_km=None if ok else "ការបំបែកសំឡេងមិនបានបង្កើតសំឡេងផ្ទៃខាងក្រោយទេ។ សូមមើល log ក្នុង backend terminal។",
+                )
+        except Exception as exc:
+            LOGGER.exception("Background regeneration failed for %s", project_id)
+            with _RECOVERY_LOCK:
+                _RECOVERY_JOBS[project_id].update(
+                    status="failed", phase="separate_failed",
+                    error_km=f"ការបង្កើតសំឡេងផ្ទៃខាងក្រោយឡើងវិញបរាជ័យ៖ {exc}",
+                )
+
+    task = asyncio.create_task(_run())
+    with _RECOVERY_LOCK:
+        _RECOVERY_JOBS[project_id]["_task"] = task
+    return {"ok": True, "status": "started"}
 
 
 @app.get("/api/projects/{project_id}/chunks")
@@ -2580,16 +3366,16 @@ def _render_mp4(project: dict, segments: list[dict], body: ExportBody) -> Path:
                 status_code=409,
                 detail=f"ប្រយោគទី {segment.get('idx', 0) + 1} មិនមានពេលវេលាចាប់ផ្តើម/បញ្ចប់ត្រឹមត្រូវ។ សូមពិនិត្យប្រយោគនោះក្នុង Editor។",
             )
-        if not segment.get("tts_path"):
+        if not segment.get("tts_path") and _voice_file_present(project["id"], segment) is None:
             raise HTTPException(
                 status_code=409,
                 detail=f"ប្រយោគទី {segment['idx'] + 1} ខ្វះសំឡេងខ្មែរ។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។",
             )
-        clip = resolve_media_file(segment["tts_path"])
-        if not clip.is_file():
+        clip = _voice_file_present(project["id"], segment)
+        if clip is None or not _clip_has_voice(clip):
             raise HTTPException(
                 status_code=409,
-                detail=f"សំឡេងខ្មែរសម្រាប់ប្រយោគទី {segment['idx'] + 1} មិនមានទេ។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។",
+                detail=f"សំឡេងខ្មែរសម្រាប់ប្រយោគទី {segment['idx'] + 1} មិនមាន ឬស្ងាត់។ សូមបើក Editor ហើយបង្កើត TTS ឡើងវិញ មុននាំចេញវីដេអូ។",
             )
         clips.append((segment, clip))
     if not clips:
@@ -2934,10 +3720,16 @@ def _note(report: dict[str, Any], key: str, text: str) -> None:
 
 
 def _missing_audio_segments(project_id: str, segments: list[dict]) -> list[dict]:
-    """Spoken segments whose Khmer voice audio is missing or unreadable.
+    """Spoken segments whose Khmer voice audio is missing or silent.
 
     This is the exact rule the export gate uses, so auto-fix and the gate
-    can never disagree about what is missing.
+    can never disagree about what is missing. v3.0: "file exists" is not
+    enough -- a zero-byte or silent clip counts as missing (the voice
+    content check listens: >=0.1s and >= -46 dBFS), and a clip that
+    exists at tts/seg_<idx>.wav counts as present even when its DB
+    reference was cleared, so recovery adopts it instead of
+    regenerating it. WAV checks are audioop-fast; only mp3 clips pay
+    an ffmpeg probe.
     """
     missing: list[dict] = []
     for seg in segments:
@@ -2945,18 +3737,8 @@ def _missing_audio_segments(project_id: str, segments: list[dict]) -> list[dict]
             continue
         if not (seg.get("text_km_final") or "").strip():
             continue
-        tts_path = seg.get("tts_path")
-        if not tts_path:
-            missing.append(seg)
-            continue
-        try:
-            audio_file = resolve_media_file(tts_path)
-        except HTTPException as exc:
-            if exc.status_code != 404:
-                raise
-            missing.append(seg)
-            continue
-        if not audio_file.is_file():
+        present = _voice_file_present(project_id, seg)
+        if present is None or not _clip_has_voice(present):
             missing.append(seg)
     return missing
 
@@ -3945,6 +4727,8 @@ class SettingsBody(BaseModel):
     llm_burst: int | None = None
     llm_retries: int | None = None
     llm_cache: bool | None = None
+    # Job router (Phase 1): how many movies run at once (1..3, default 1).
+    router_max_concurrent: int | None = None
     temp_dir: str | None = None
     delete_after_download: bool | None = None
     retention_hours: int | None = None
@@ -4196,6 +4980,8 @@ def put_settings(body: SettingsBody) -> dict[str, Any]:
         updates["llm_burst"] = max(1, min(50, int(updates["llm_burst"])))
     if "llm_retries" in updates:
         updates["llm_retries"] = max(1, min(8, int(updates["llm_retries"])))
+    if "router_max_concurrent" in updates:
+        updates["router_max_concurrent"] = max(1, min(3, int(updates["router_max_concurrent"])))
     if "gemini_quota_project" in updates:
         quota_project = str(updates["gemini_quota_project"] or "").strip()
         if quota_project and not re.fullmatch(r"[A-Za-z0-9-]{1,128}", quota_project):

@@ -3,12 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import {
+  AlertTriangle,
   AudioLines,
   Captions,
+  Eye,
+  EyeOff,
   Film,
   Music,
   Pause,
   Play,
+  Sparkles,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -60,6 +64,15 @@ export interface TimelineProps {
   solo?: TimelineTrackState;
   onToggleMute?: (track: TimelineTrackId) => void;
   onToggleSolo?: (track: TimelineTrackId) => void;
+  /** Reference layout: hide the internal header (page toolbar owns it),
+   *  render V/A/S/A2/FX tracks with eye toggles. */
+  reference?: boolean;
+  flaggedIds?: ReadonlySet<number>;
+  fxEnabled?: boolean;
+  fxLabel?: string;
+  follow?: boolean;
+  snap?: boolean;
+  syncPreview?: boolean;
 }
 
 const ZOOM_MIN = 0.5;
@@ -112,6 +125,7 @@ function TrackToggle({
 
 function TrackHeader({
   icon,
+  code,
   name,
   heightClass,
   track,
@@ -119,28 +133,55 @@ function TrackHeader({
   solo,
   onToggleMute,
   onToggleSolo,
+  visible = true,
+  onToggleVisible,
 }: {
   icon: ReactNode;
+  code?: string;
   name: string;
   heightClass: string;
-  /** Omit for tracks with no audio (V1 Video): no M/S buttons are rendered. */
+  /** Omit for tracks with no audio (V Video / FX): no M/S buttons. */
   track?: TimelineTrackId;
   muted: TimelineTrackState;
   solo: TimelineTrackState;
   onToggleMute?: (track: TimelineTrackId) => void;
   onToggleSolo?: (track: TimelineTrackId) => void;
+  visible?: boolean;
+  onToggleVisible?: () => void;
 }) {
   return (
     <div
       className={cn(
         "flex shrink-0 items-center gap-1.5 border-b border-white/[0.06] px-2",
-        heightClass
+        heightClass,
+        !visible && "opacity-55"
       )}
     >
-      <span className="shrink-0 text-white/60">{icon}</span>
-      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-white/80">
+      {code ? (
+        <span className="grid h-6 w-7 shrink-0 place-items-center rounded bg-white/[0.06] text-xs font-extrabold text-white/80">
+          {code}
+        </span>
+      ) : (
+        <span className="shrink-0 text-white/60">{icon}</span>
+      )}
+      <span className="min-w-0 flex-1 truncate font-khmer text-xs font-semibold leading-snug text-white/80" title={name}>
         {name}
       </span>
+      {onToggleVisible && (
+        <button
+          type="button"
+          aria-label={`${visible ? "លាក់" : "បង្ហាញ"} ${name}`}
+          aria-pressed={visible}
+          title={`${visible ? "លាក់" : "បង្ហាញ"} ${name} (track visibility)`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onToggleVisible();
+          }}
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-md text-white/55 transition hover:bg-white/[0.06] hover:text-white"
+        >
+          {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+        </button>
+      )}
       {track && (
         <>
           <TrackToggle
@@ -180,6 +221,13 @@ export function Timeline({
   solo: soloProp,
   onToggleMute,
   onToggleSolo,
+  reference = false,
+  flaggedIds,
+  fxEnabled = false,
+  fxLabel = "ស្រទាប់លើ",
+  follow = true,
+  snap = false,
+  syncPreview = true,
 }: TimelineProps) {
   const { toast } = useToast();
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -190,6 +238,7 @@ export function Timeline({
   const [localPlayhead, setPlayhead] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [legendOpen, setLegendOpen] = useState(false);
+  const [trackVisible, setTrackVisible] = useState({ video: true, fx: true });
 
   // Close the speaker-legend popover on Escape.
   useEffect(() => {
@@ -340,14 +389,25 @@ export function Timeline({
 
   useEffect(() => {
     setPlayhead(selected ? selected.start : 0);
-    if (!selected) return;
+    if (!selected || !follow) return;
     const viewport = viewportRef.current;
     if (!viewport || pxPerSec <= 0) return;
     const x = selected.start * pxPerSec;
     if (x < viewport.scrollLeft || x > viewport.scrollLeft + viewport.clientWidth) {
       viewport.scrollTo({ left: Math.max(0, x - viewport.clientWidth / 2), behavior: "smooth" });
     }
-  }, [selected?.id, total, pxPerSec]);
+  }, [selected?.id, total, pxPerSec, follow]);
+
+  // Follow: while playing, keep the playhead inside the viewport.
+  useEffect(() => {
+    if (!follow || currentTime == null || pxPerSec <= 0) return;
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const x = currentTime * pxPerSec;
+    if (x < viewport.scrollLeft || x > viewport.scrollLeft + viewport.clientWidth) {
+      viewport.scrollLeft = Math.max(0, x - viewport.clientWidth / 3);
+    }
+  }, [currentTime, follow, pxPerSec]);
 
   useEffect(() => {
     return () => {
@@ -436,19 +496,9 @@ export function Timeline({
       return sum / (end - start);
     });
   }, [waveform]);
-  // F26: whether any real waveform data exists at all. When false, the A1
-  // Dub track renders flat/empty — never decorative bars.
+  // F26: whether any real waveform data exists at all. When false, the A
+  // track renders flat/labelled — never decorative bars.
   const hasWaveform = bars.length > 0;
-
-  // Slice of the (downsampled) global waveform that falls inside a segment.
-  // The global waveform is sampled across the whole timeline, so a segment's
-  // slice is bars[floor(start/total*N) .. ceil(end/total*N)].
-  const barsForSegment = (seg: Segment): number[] => {
-    if (!bars.length) return [];
-    const startIdx = Math.floor((seg.start / total) * bars.length);
-    const endIdx = Math.max(startIdx + 1, Math.ceil((seg.end / total) * bars.length));
-    return bars.slice(startIdx, Math.min(bars.length, endIdx));
-  };
 
   const seekFromClientX = (clientX: number) => {
     const el = contentRef.current;
@@ -461,6 +511,21 @@ export function Timeline({
       time = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) * total;
     }
     time = Math.max(0, Math.min(total, time));
+    if (snap && segments.length) {
+      // Snap to the nearest segment boundary within half a second.
+      let nearest = time;
+      let best = 0.5;
+      for (const segment of segments) {
+        for (const boundary of [segment.start, segment.end]) {
+          const distance = Math.abs(boundary - time);
+          if (distance < best) {
+            best = distance;
+            nearest = boundary;
+          }
+        }
+      }
+      time = nearest;
+    }
     setPlayhead(time);
     onSeek?.(time);
   };
@@ -473,9 +538,9 @@ export function Timeline({
     stop();
     onSelect?.(segment.id);
     onSelectSegment?.(String(segment.id));
-    onSeek?.(segment.start);
+    if (syncPreview) onSeek?.(segment.start);
     setPlayhead(segment.start);
-  }, [onSelect, onSelectSegment, onSeek]);
+  }, [onSelect, onSelectSegment, onSeek, syncPreview]);
 
   const speakerColor = (seg: Segment) => speakerMap[seg.speaker_id || ""]?.color || "#34d399";
   const speakerLabel = (seg: Segment) => speakerMap[seg.speaker_id || ""]?.label;
@@ -489,7 +554,7 @@ export function Timeline({
   // playhead tick now only moves the playhead line + header time.
   // A segment edit still rebuilds them (segments identity changes).
   // Dep lists name values, not the helper closures (speakerColor /
-  // blockStyle / barsForSegment only read those values), so a cached
+  // blockStyle only reads those values), so a cached
   // block is correct exactly when the values are unchanged.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // V1 Video track — one button per segment.
@@ -513,7 +578,7 @@ export function Timeline({
             data-active={active}
             style={{
               ...blockStyle(segment),
-              background: `linear-gradient(180deg, ${color}${active ? "aa" : "66"}, ${color}22)`,
+              background: `${color}${active ? "aa" : "55"}`,
               borderColor: `${color}${active ? "dd" : "55"}`,
               boxShadow: active ? "0 0 0 2px rgba(251,191,36,0.9)" : undefined,
             }}
@@ -525,12 +590,12 @@ export function Timeline({
               if (w < 26) return null;
               return (
                 <span className="flex h-full min-w-0 flex-col justify-center gap-0.5 px-1.5 py-1">
-                  <span className="min-w-0 truncate text-[11px] font-semibold text-black/70">
+                  <span className="min-w-0 truncate text-xs font-semibold text-black/70">
                     {segment.idx + 1}
                     {w >= 64 && speakerLabel(segment) ? ` · ${speakerLabel(segment)}` : ""}
                   </span>
                   {w >= 120 && (
-                    <span className="line-clamp-2 min-w-0 font-khmer text-[11px] leading-snug text-black/75">
+                    <span className="line-clamp-2 min-w-0 font-khmer text-xs leading-snug text-black/75">
                       {segment.text_km_final || segment.text_km_draft || segment.text_zh}
                     </span>
                   )}
@@ -549,12 +614,14 @@ export function Timeline({
       handleSelectSegment,
     ],
   );
-  // A1 Dub track — one button per segment, with its waveform slice.
+  // A2 Dubbed TTS track — one block per segment. Ready voice is teal;
+  // a dialogue line with no voice is an amber outline, never hidden.
   const dubBlocks = useMemo(
     () =>
       segments.map((segment) => {
         const active = selected?.id === segment.id;
-        const segBars = barsForSegment(segment);
+        const ready = Boolean(segment.audio_url) || segment.tts_status === "ready";
+        const missing = !segment.non_dialogue && !ready;
         return (
           <button
             key={segment.id}
@@ -563,47 +630,29 @@ export function Timeline({
               event.stopPropagation();
               handleSelectSegment(segment);
             }}
-            title={`${segment.idx + 1}. Dub · ${formatTime(segment.start)}–${formatTime(
-              segment.end
-            )}${segBars.length === 0 ? " · គ្មាន waveform" : ""}`}
+            title={`${segment.idx + 1}. ${ready ? "សំឡេងខ្មែររួចរាល់" : "មិនទាន់មានសំឡេង"} · ${formatTime(segment.start)}–${formatTime(segment.end)}`}
             className={cn(
-              "absolute top-1.5 bottom-1.5 overflow-hidden border border-emerald-400/30 bg-emerald-400/15 text-left",
+              "absolute top-1.5 bottom-1.5 overflow-hidden border text-left",
+              ready
+                ? "border-teal-300/40 bg-teal-300/20"
+                : missing
+                  ? "border-amber-400/60 bg-amber-400/10"
+                  : "border-white/10 bg-white/[0.03]",
               dimDub && "opacity-40",
               active && "ring-2 ring-amber-300"
             )}
             style={blockStyle(segment)}
           >
-            {(() => {
-              const w = blockWidthPx(segment);
-              if (w < 18) return null;
-              return (
-                <span className="flex h-full min-w-0 flex-col px-1 pt-0.5">
-                  <span className="min-w-0 truncate text-[11px] font-semibold text-emerald-100/80">
-                    {segment.idx + 1}
-                  </span>
-                  {w >= 28 && (
-                    <span
-                      className="flex min-h-0 flex-1 items-end gap-[1px] pb-1"
-                      aria-hidden
-                    >
-                      {segBars.length > 0 ? (
-                        segBars.map((peak, i) => (
-                          <span
-                            key={i}
-                            className="flex-1 rounded-sm bg-emerald-300/70"
-                            style={{ height: `${Math.max(8, peak * 100)}%` }}
-                          />
-                        ))
-                      ) : (
-                        // F26: no waveform — flat empty bar, never
-                        // fake decorative bars.
-                        <span className="h-[3px] w-full rounded-sm bg-emerald-300/15" />
-                      )}
-                    </span>
-                  )}
+            {blockWidthPx(segment) >= 34 && (
+              <span className="flex h-full min-w-0 items-center gap-1 px-1.5">
+                <span className={cn("min-w-0 truncate text-xs font-semibold", ready ? "text-teal-100/90" : "text-amber-200/90")}>
+                  {segment.idx + 1}
                 </span>
-              );
-            })()}
+                {missing && blockWidthPx(segment) >= 72 && (
+                  <span className="min-w-0 truncate font-khmer text-xs text-amber-200/80">ខ្វះសំឡេង</span>
+                )}
+              </span>
+            )}
           </button>
         );
       }),
@@ -612,17 +661,17 @@ export function Timeline({
       selected?.id,
       pxPerSec,
       total,
-      speakerMap,
-      bars,
       dimDub,
       handleSelectSegment,
     ],
   );
-  // C1 Captions track — one button per segment.
+  // S Subtitles track — one button per segment, amber warning marker
+  // for flagged/problem lines (same flagged set as the monitor).
   const captionBlocks = useMemo(
     () =>
       segments.map((segment) => {
         const active = selected?.id === segment.id;
+        const flagged = Boolean(flaggedIds?.has(segment.id));
         return (
           <button
             key={segment.id}
@@ -631,16 +680,22 @@ export function Timeline({
               event.stopPropagation();
               handleSelectSegment(segment);
             }}
-            title={`${segment.idx + 1}. · ${formatTime(segment.start)}–${formatTime(
-              segment.end
-            )}`}
+            title={`${segment.idx + 1}. · ${formatTime(segment.start)}–${formatTime(segment.end)}${flagged ? " · ត្រូវពិនិត្យ" : ""}`}
             className={cn(
-              "absolute top-1.5 bottom-1.5 overflow-hidden border border-violet-400/30 bg-violet-400/10 text-left",
+              "absolute top-1.5 bottom-1.5 overflow-hidden border text-left",
+              flagged
+                ? "border-amber-400/70 bg-amber-400/15"
+                : "border-violet-400/30 bg-violet-400/10",
               dimCaptions && "opacity-40",
               active && "ring-2 ring-amber-300"
             )}
             style={blockStyle(segment)}
           >
+            {flagged && (
+              <span className="absolute right-0.5 top-0.5 text-amber-300" aria-hidden="true">
+                <AlertTriangle size={12} />
+              </span>
+            )}
             {blockWidthPx(segment) >= 64 && (
               <span className="flex h-full min-w-0 items-center px-1.5">
                 <span className="min-w-0 truncate font-khmer text-xs leading-snug text-violet-100/85">
@@ -657,6 +712,7 @@ export function Timeline({
       pxPerSec,
       total,
       dimCaptions,
+      flaggedIds,
       handleSelectSegment,
     ],
   );
@@ -667,9 +723,11 @@ export function Timeline({
   };
 
   return (
-    <div className="panel relative flex h-full w-full flex-col overflow-hidden">
+    <div className="panel timeline-panel relative flex h-full w-full flex-col overflow-hidden">
       {/* Header row — overflow-hidden so nothing inside it can ever spill
-          onto the ruler below (the old wrapping speaker legend did). */}
+          onto the ruler below (the old wrapping speaker legend did).
+          Reference layout hides it: the page toolbar owns play/zoom. */}
+      {!reference && (
       <div className="flex h-10 shrink-0 items-center justify-between gap-3 overflow-hidden border-b border-white/[0.06] px-3">
         <div className="flex min-w-0 items-center gap-2">
           <button
@@ -771,6 +829,7 @@ export function Timeline({
           </button>
         </div>
       </div>
+      )}
 
       {/* Speaker-legend popover (sibling of the header, so the header's
           overflow-hidden can never clip it). It starts below the ruler and
@@ -784,7 +843,7 @@ export function Timeline({
             onClick={() => setLegendOpen(false)}
             className="fixed inset-0 z-30 cursor-default bg-transparent"
           />
-          <div className="absolute left-3 top-[68px] z-40 max-h-[10.5rem] w-80 max-w-[calc(100%-1.5rem)] overflow-y-auto rounded-xl border border-white/10 bg-[#0c1116] p-2 shadow-2xl [scrollbar-width:thin]">
+          <div className={cn("absolute left-3", reference ? "top-9" : "top-[68px]", "z-40 max-h-[10.5rem] w-80 max-w-[calc(100%-1.5rem)] overflow-y-auto rounded-xl border border-white/10 bg-[#0c1116] p-2 shadow-2xl [scrollbar-width:thin]")}>
             <div className="mb-1 px-1.5 py-1 text-xs text-white/60">
               {speakers.length} តួអង្គ · ពណ៌តាមតួអង្គ
             </div>
@@ -796,7 +855,7 @@ export function Timeline({
                 >
                   <span
                     className="h-2 w-2 shrink-0 rounded-full"
-                    style={{ background: speaker.color, boxShadow: `0 0 6px ${speaker.color}80` }}
+                    style={{ background: speaker.color }}
                   />
                   <span className="min-w-0 truncate font-khmer">{speaker.label}</span>
                 </span>
@@ -809,46 +868,87 @@ export function Timeline({
       {/* Body: track headers + scrollable tracks */}
       <div className="flex min-h-0 flex-1">
         {/* Left track-header column (fixed, never scrolls horizontally) */}
-        <div className="flex w-40 shrink-0 flex-col border-r border-white/[0.06]">
-          <div className="h-7 shrink-0 border-b border-white/[0.06]" aria-hidden />
+        <div className="flex w-44 shrink-0 flex-col border-r border-white/[0.06]">
+          <div className="flex h-7 shrink-0 items-center border-b border-white/[0.06] px-2" aria-hidden={!reference}>
+            {reference && speakers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setLegendOpen((value) => !value)}
+                aria-expanded={legendOpen}
+                title="តួអង្គទាំងអស់ (All speakers)"
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-xs text-white/70 transition hover:bg-white/[0.06] hover:text-white"
+              >
+                <span className="flex -space-x-1" aria-hidden>
+                  {speakers.slice(0, 3).map((speaker) => (
+                    <span
+                      key={speaker.id}
+                      className="h-2.5 w-2.5 rounded-full border border-black/40"
+                      style={{ background: speaker.color }}
+                    />
+                  ))}
+                </span>
+                <span className="font-khmer">{speakers.length} តួអង្គ</span>
+              </button>
+            )}
+          </div>
           <TrackHeader
             icon={<Film size={14} />}
-            name="V1 Video"
-            heightClass="h-14"
+            code="V"
+            name="វីដេអូ"
+            heightClass="h-9"
             muted={muted}
             solo={solo}
-            onToggleMute={onToggleMute}
-            onToggleSolo={onToggleSolo}
-          />
-          <TrackHeader
-            icon={<AudioLines size={14} />}
-            name="A1 Dub"
-            heightClass="h-14"
-            track="dub"
-            muted={muted}
-            solo={solo}
-            onToggleMute={onToggleMute}
-            onToggleSolo={onToggleSolo}
+            visible={trackVisible.video}
+            onToggleVisible={() => setTrackVisible((v) => ({ ...v, video: !v.video }))}
           />
           <TrackHeader
             icon={<Music size={14} />}
-            name="A2 Background"
-            heightClass="h-12"
+            code="A"
+            name="សំឡេងដើម/ផ្ទៃ"
+            heightClass="h-9"
             track="background"
             muted={muted}
             solo={solo}
             onToggleMute={onToggleMute}
             onToggleSolo={onToggleSolo}
+            visible={!muted.background}
+            onToggleVisible={() => onToggleMute?.("background")}
           />
           <TrackHeader
             icon={<Captions size={14} />}
-            name="C1 Captions"
-            heightClass="h-12"
+            code="S"
+            name="អត្ថបទរត់"
+            heightClass="h-9"
             track="captions"
             muted={muted}
             solo={solo}
             onToggleMute={onToggleMute}
             onToggleSolo={onToggleSolo}
+            visible={!muted.captions}
+            onToggleVisible={() => onToggleMute?.("captions")}
+          />
+          <TrackHeader
+            icon={<AudioLines size={14} />}
+            code="A2"
+            name="សំឡេងខ្មែរ"
+            heightClass="h-9"
+            track="dub"
+            muted={muted}
+            solo={solo}
+            onToggleMute={onToggleMute}
+            onToggleSolo={onToggleSolo}
+            visible={!muted.dub}
+            onToggleVisible={() => onToggleMute?.("dub")}
+          />
+          <TrackHeader
+            icon={<Sparkles size={14} />}
+            code="FX"
+            name="ស្រទាប់លើ"
+            heightClass="h-8"
+            muted={muted}
+            solo={solo}
+            visible={trackVisible.fx}
+            onToggleVisible={() => setTrackVisible((v) => ({ ...v, fx: !v.fx }))}
           />
         </div>
 
@@ -911,7 +1011,7 @@ export function Timeline({
                           : "translateX(-50%)",
                     }}
                   >
-                    <span className="text-[11px] tabular-nums leading-none text-white/55">
+                    <span className="text-xs tabular-nums leading-none text-white/55">
                       {formatTime(tick)}
                     </span>
                     <span className="mt-[3px] h-[5px] w-px bg-white/25" aria-hidden />
@@ -920,23 +1020,16 @@ export function Timeline({
               })}
             </div>
 
-            {/* V1 Video */}
-            <div className="relative h-14 border-b border-white/[0.06]" {...rowSeekProps}>
-              {videoBlocks}
+            {/* V Video */}
+            <div className="relative h-9 border-b border-white/[0.06]" {...rowSeekProps}>
+              {trackVisible.video ? videoBlocks : null}
             </div>
 
-            {/* A1 Dub */}
-            <div className="relative h-14 border-b border-white/[0.06]" {...rowSeekProps}>
-              {!hasWaveform && segments.length > 0 && (
-                <span className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-khmer text-[11px] text-white/35">
-                  គ្មាន waveform — មិនទាន់មានទិន្នន័យរលកសំឡេង
-                </span>
-              )}
-              {dubBlocks}
-            </div>
-
-            {/* A2 Background — one continuous block, 0…duration */}
-            <div className="relative h-12 border-b border-white/[0.06]" {...rowSeekProps}>
+            {/* A Original/background audio — real waveform bars when the
+                backend provides them; flat + labelled when it does not.
+                Original dialogue stays muted in preview; this track is the
+                separated background (music/ambience) the export mixes. */}
+            <div className="relative h-9 border-b border-white/[0.06]" {...rowSeekProps}>
               <div
                 className={cn(
                   "absolute top-1.5 bottom-1.5 flex items-center gap-1.5 overflow-hidden rounded-md border border-sky-400/30 bg-sky-400/10 px-2",
@@ -954,28 +1047,63 @@ export function Timeline({
                     : { left: 0, width: "100%" }
                 }
               >
-                <Music size={13} className="shrink-0 text-sky-300/80" />
-                <span className="truncate text-xs font-medium text-sky-100/80">
-                  Background audio
-                </span>
+                <Music size={13} className="relative z-10 shrink-0 text-sky-300/80" />
+                {hasWaveform ? (
+                  <span className="flex h-full min-w-0 flex-1 items-center gap-[1px] py-1" aria-hidden="true">
+                    {bars.map((peak, i) => (
+                      <span
+                        key={i}
+                        className="min-w-0 flex-1 rounded-sm bg-sky-300/60"
+                        style={{ height: `${Math.max(8, peak * 100)}%` }}
+                      />
+                    ))}
+                  </span>
+                ) : (
+                  <span className="truncate font-khmer text-xs font-medium text-sky-100/80">
+                    សំឡេងផ្ទៃខាងក្រោយ · គ្មាន waveform
+                  </span>
+                )}
               </div>
             </div>
 
-            {/* C1 Captions */}
-            <div className="relative h-12 border-b border-white/[0.06]" {...rowSeekProps}>
+            {/* S Subtitles */}
+            <div className="relative h-9 border-b border-white/[0.06]" {...rowSeekProps}>
               {captionBlocks}
+            </div>
+
+            {/* A2 Dubbed TTS */}
+            <div className="relative h-9 border-b border-white/[0.06]" {...rowSeekProps}>
+              {segments.length > 0 && !segments.some((segment) => segment.audio_url || segment.tts_status === "ready") && (
+                <span className="pointer-events-none absolute left-2 top-1/2 z-10 -translate-y-1/2 font-khmer text-xs text-amber-300">
+                  TTS មិនទាន់រួចរាល់ — ត្រូវបង្កើតសំឡេងឡើងវិញ
+                </span>
+              )}
+              {dubBlocks}
+            </div>
+
+            {/* FX Overlay / creator badge timing */}
+            <div className="relative h-8 border-b border-white/[0.06]" {...rowSeekProps}>
+              {trackVisible.fx && fxEnabled ? (
+                <div
+                  className="absolute top-1 bottom-1 flex items-center gap-1.5 overflow-hidden rounded-md border border-fuchsia-400/40 bg-fuchsia-400/15 px-2"
+                  style={pxPerSec > 0 ? { left: 0, width: Math.max(2, displayDuration * pxPerSec) } : { left: 0, width: "100%" }}
+                >
+                  <Sparkles size={13} className="shrink-0 text-fuchsia-200/90" />
+                  <span className="truncate font-khmer text-xs font-medium text-fuchsia-100/90">{fxLabel}</span>
+                </div>
+              ) : (
+                <span className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 font-khmer text-xs text-white/40">
+                  {trackVisible.fx ? "ស្រទាប់លើបិទ" : "ស្រទាប់លើបានលាក់"}
+                </span>
+              )}
             </div>
 
             {/* Playhead — one line spanning ruler + all tracks */}
             <div
               className="pointer-events-none absolute bottom-0 top-0 z-30 w-0.5 bg-red-500"
-              style={
-                pxPerSec > 0
-                  ? { left: playhead * pxPerSec, boxShadow: "0 0 12px rgba(239,68,68,0.8)" }
-                  : { left: `${playheadPercent}%`, boxShadow: "0 0 12px rgba(239,68,68,0.8)" }
-              }
+              style={pxPerSec > 0 ? { left: playhead * pxPerSec } : { left: `${playheadPercent}%` }}
             >
-              <span className="absolute -left-[4px] top-0 h-[9px] w-[9px] rounded-full bg-red-500 shadow-[0_0_12px_rgba(239,68,68,0.9)]" />
+              <span className="absolute -left-[4px] top-0 h-[9px] w-[9px] rounded-full bg-red-500 " />
             </div>
           </div>
         </div>

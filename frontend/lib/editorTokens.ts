@@ -1,5 +1,6 @@
 /**
- * CamDub editor brand tokens (Phase 1 of the editor UI rebuild).
+ * CamDub editor brand tokens (Phase 1 of the editor UI rebuild,
+ * aligned to the v3 spec 2026-12-11).
  *
  * Single source of truth for the editor's visual identity. Values are mirrored
  * as CSS variables in `styles/editor-tokens.css` under `.editor-shell` — keep
@@ -19,11 +20,13 @@
 
 export const EDITOR_TOKENS = {
   ink: "#0A0E1A",
-  panel: "#121A2E",
-  raised: "#18223B",
-  border: "#2A3555",
-  text: "#FFFFFF",
-  textSecondary: "#9AA6C0",
+  panel: "#0F1626",
+  raised: "#141C30",
+  surface3: "#1B2540",
+  border: "#26314D",
+  text: "#F4F7FB",
+  textSecondary: "#AAB4CC",
+  textMuted: "#7C88A6",
   primary: "#19E3C1", // teal
   amber: "#FFB547",
   danger: "#FF5A5F",
@@ -39,14 +42,14 @@ export const EDITOR_PRIMARY_INK = "#04241C";
  * enough to tell speakers apart at a glance.
  */
 export const SPEAKER_PALETTE = [
-  "#19E3C1", // 0 teal
-  "#38BDF8", // 1 sky
+  "#5AA9FF", // 0 blue
+  "#FF7EB6", // 1 pink
   "#FFB547", // 2 amber
-  "#F472B6", // 3 pink
-  "#A78BFA", // 4 violet
-  "#A3E635", // 5 lime
-  "#FB923C", // 6 orange
-  "#FB7185", // 7 rose
+  "#A78BFA", // 3 violet
+  "#34D399", // 4 green
+  "#FF8A5C", // 5 orange
+  "#22D3EE", // 6 cyan
+  "#E5E56B", // 7 yellow
 ] as const;
 
 export function speakerColor(index: number): string {
@@ -63,16 +66,20 @@ export const EDITOR_GEOMETRY = {
   controlHeight: 32,
   controlHeightLarge: 40,
   chipHeight: 24,
-  topBarHeight: 52,
+  topBarHeight: 48,
   actionBarHeight: 44,
   statusBarHeight: 28,
   dockHeightDefault: 260,
   dockHeightMin: 120,
   dockHeightMax: 480,
-  leftWidthDefault: 420,
-  leftWidthMin: 400,
-  leftWidthMax: 560,
+  leftWidthDefault: 420, // SSR fallback only — the store defaults to 32% of the viewport on first load
+  leftWidthMin: 360,
+  /** Safety net for the store clamp; the page enforces max 42% of the viewport. */
+  leftWidthMax: 900,
   toolsRailWidth: 64,
+  appRailWidth: 56,
+  appRailWidthExpanded: 220,
+  inspectorWidth: 320,
 } as const;
 
 // ── Playback (Phase 4) ───────────────────────────────────────────────────
@@ -100,11 +107,11 @@ export const EDITOR_FONTS = {
 
 export const EDITOR_TYPE = {
   body: 14,
-  khmerLine: 16,
+  khmerLine: 17,
   secondary: 13,
   min: 12,
-  /** Khmer line-height, never below 1.6. */
-  khmerLineHeight: 1.6,
+  /** Khmer line-height, never below 1.65. */
+  khmerLineHeight: 1.65,
 } as const;
 
 // ── Motion ─────────────────────────────────────────────────────────────────

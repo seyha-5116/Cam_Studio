@@ -24,12 +24,14 @@
  *   Recap shortcut to Verify (Phase 6, same runVerify), Fix Lines, zoom slider
  *   (Phase 7: the slider and the Timeline's own zoom buttons share the
  *   page zoom — one source of truth, no zoom state in the Timeline).
- * - EditorStatusBar — selected-line info, translation quality + report link,
- *   counts, notification bell (toast log), shortcuts help.
- *   (Phase 8: the bell log is newest-first with times, kind labels,
- *   per-entry actions and copy-details, and closes on Escape / outside
- *   click; the "?" button opens the shortcuts sheet; the status bar
- *   shows the real verifying / bulk-generating busy state.)
+ * - EditorStatusBar — selected-line info, background job + cancel (or the
+ *   translation quality + report link when idle), counts from
+ *   selectEditorCounts, shortcuts help. (v3 step 2: the middle is the ONE
+ *   place for the running job, with a cancel button for the bulk voice
+ *   run; the right side no longer repeats the busy state.)
+ * - NotificationBell — the toast log (newest-first, times, kind labels,
+ *   per-entry actions, copy-details; closes on Escape / outside click).
+ *   Lives in the TOP BAR since v3 step 3 (it was in the status bar).
  * - EditorSplitter — pointer-drag splitter; writes the CSS variable on the
  *   shell root directly during drag (no React re-render per frame) and
  *   commits to the store on release.
@@ -542,59 +544,25 @@ const SHORTCUTS_TITLE = [
   "Ctrl+Enter — Refine ប្រយោគដែលបានជ្រើស",
 ].join("\n");
 
-export function EditorStatusBar({
-  selected,
-  readyCount,
-  total,
-  needsRetryCount,
-  flaggedCount,
-  lockedCount,
-  refinedCount,
-  speakersCount,
-  coverage,
-  flagsCount,
-  projectId,
-  verifying,
-  bulkGenerating,
-  bulkGenDone,
-  bulkGenTotal,
-}: {
-  selected?: Segment | null;
-  readyCount: number;
-  total: number;
-  needsRetryCount: number;
-  flaggedCount: number;
-  lockedCount: number;
-  refinedCount: number;
-  speakersCount: number;
-  coverage: number;
-  flagsCount: number;
-  projectId: string;
-  /** True while runVerify is running (Phase 8) — shown in the status bar. */
-  verifying?: boolean;
-  /** True while the bulk generate-missing run is going (Phase 8). */
-  bulkGenerating?: boolean;
-  /** Lines processed so far in the bulk run (real done/total). */
-  bulkGenDone?: number;
-  /** Lines the bulk run will process. */
-  bulkGenTotal?: number;
-}) {
+// ── Notification bell + log (top bar, v3 step 3) ─────────────────────────
+
+/**
+ * The ONE place for the notification log: bell button + panel with the
+ * toast history (newest first). Moved from the status bar to the top bar
+ * in v3 step 3 — the panel opens DOWN from the bell (see the topbar
+ * override in editor-shell.css).
+ */
+export function NotificationBell() {
   const { log, clearLog } = useToast();
   const [logOpen, setLogOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const bellRef = useRef<HTMLButtonElement | null>(null);
   const logPanelRef = useRef<HTMLDivElement | null>(null);
-  const helpRef = useRef<HTMLButtonElement | null>(null);
   const errorCount = log.filter((entry) => entry.kind === "error").length;
   // Newest first: the log stores toasts in the order they fired (oldest
   // first); the panel shows the latest at the top.
   const orderedLog = useMemo(() => [...log].reverse(), [log]);
-  const closeShortcuts = () => {
-    setShortcutsOpen(false);
-    helpRef.current?.focus();
-  };
-  // Phase 8 — the log closes on Escape and on outside click (it only
-  // toggled from the bell before), and focus returns to the bell.
+  // The log closes on Escape and on outside click, and focus returns to
+  // the bell.
   useEffect(() => {
     if (!logOpen) return;
     const onPointerDown = (event: MouseEvent) => {
@@ -630,6 +598,194 @@ export function EditorStatusBar({
       .join("\n");
     if (navigator.clipboard) navigator.clipboard.writeText(text);
   };
+
+  return (
+    <span className="editor-bell-wrap">
+      <button
+        ref={bellRef}
+        type="button"
+        onClick={() => setLogOpen((open) => !open)}
+        className="editor-bell-btn"
+        aria-haspopup="dialog"
+        aria-expanded={logOpen}
+        aria-label={t("editor", "logTitle")}
+        title={`${t("editor", "logTitle")} (Notification log — errors and toasts)`}
+      >
+        <Bell size={15} aria-hidden="true" />
+        {errorCount > 0 ? (
+          <span className="editor-bell-badge">{errorCount}</span>
+        ) : null}
+      </button>
+      {logOpen ? (
+        <div
+          ref={logPanelRef}
+          className="editor-notif-log"
+          role="log"
+          aria-label={t("editor", "logTitle")}
+        >
+          <div className="editor-notif-log-header">
+            <span>{t("editor", "logTitle")}</span>
+            <span className="editor-notif-log-header-actions">
+              <button
+                type="button"
+                onClick={clearLog}
+                className="editor-notif-log-clear"
+                title={`${t("editor", "clearLog")} (Clear log)`}
+              >
+                <Trash2 size={12} aria-hidden="true" />
+                {t("editor", "clearLog")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLogOpen(false)}
+                className="editor-notif-log-close"
+                aria-label={t("editor", "logClose")}
+                title={`${t("editor", "logClose")} (Close — Esc)`}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+          {log.length === 0 ? (
+            <p className="editor-notif-log-empty">
+              {t("editor", "logEmpty")}
+            </p>
+          ) : (
+            <ul className="editor-notif-log-list">
+              {orderedLog.map((entry) => (
+                <li key={entry.id} className="editor-notif-log-item">
+                  <span aria-hidden="true">
+                    {entry.kind === "error" ? (
+                      <AlertTriangle size={13} />
+                    ) : entry.kind === "success" ? (
+                      <CheckCircle2 size={13} />
+                    ) : (
+                      <Info size={13} />
+                    )}
+                  </span>
+                  <span className="editor-notif-log-text">
+                    <span className="editor-notif-log-meta">
+                      <span className="editor-notif-log-kind">
+                        {entry.kind === "error"
+                          ? t("editor", "logKindError")
+                          : entry.kind === "success"
+                            ? t("editor", "logKindSuccess")
+                            : t("editor", "logKindInfo")}
+                      </span>
+                      <span className="editor-notif-log-time tabular-nums">
+                        {typeof entry.at === "number"
+                          ? new Date(entry.at).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                              second: "2-digit",
+                              hour12: false,
+                            })
+                          : ""}
+                      </span>
+                    </span>
+                    <span className="editor-notif-log-title">
+                      {entry.title}
+                    </span>
+                    {entry.message ? (
+                      <span className="editor-notif-log-message">
+                        {entry.message}
+                      </span>
+                    ) : null}
+                    {entry.details ? (
+                      <span className="editor-notif-log-details">
+                        {entry.details}
+                      </span>
+                    ) : null}
+                    {entry.action || entry.details ? (
+                      <span className="editor-notif-log-actions">
+                        {entry.action ? (
+                          <button
+                            type="button"
+                            onClick={() => entry.action?.onClick()}
+                            className="editor-notif-log-action-btn"
+                          >
+                            {entry.action.label}
+                          </button>
+                        ) : null}
+                        {entry.details ? (
+                          <button
+                            type="button"
+                            onClick={() => copyEntry(entry)}
+                            className="editor-notif-log-action-btn"
+                            title={`${t("editor", "logCopyDetails")} (Copy details)`}
+                          >
+                            <Copy size={11} aria-hidden="true" />
+                            {t("editor", "logCopyDetails")}
+                          </button>
+                        ) : null}
+                      </span>
+                    ) : null}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+    </span>
+  );
+}
+
+// ── Status bar ─────────────────────────────────────────────────────────────
+
+/**
+ * 28px status bar (v3 step 2): left = selected line, middle = the running
+ * background job with a cancel button (bulk voice generation) or, when
+ * idle, the translation quality + report link; right = the single counts
+ * line from selectEditorCounts + shortcuts help. The busy state lives in
+ * the middle ONLY — the right side no longer repeats it.
+ */
+export function EditorStatusBar({
+  selected,
+  readyCount,
+  total,
+  needsRetryCount,
+  flaggedCount,
+  lockedCount,
+  refinedCount,
+  speakersCount,
+  coverage,
+  flagsCount,
+  projectId,
+  verifying,
+  bulkGenerating,
+  bulkGenDone,
+  bulkGenTotal,
+  onCancelBulkGen,
+}: {
+  selected?: Segment | null;
+  readyCount: number;
+  total: number;
+  needsRetryCount: number;
+  flaggedCount: number;
+  lockedCount: number;
+  refinedCount: number;
+  speakersCount: number;
+  coverage: number;
+  flagsCount: number;
+  projectId: string;
+  /** True while runVerify is running — shown as the middle job. */
+  verifying?: boolean;
+  /** True while the bulk generate-missing run is going. */
+  bulkGenerating?: boolean;
+  /** Lines processed so far in the bulk run (real done/total). */
+  bulkGenDone?: number;
+  /** Lines the bulk run will process. */
+  bulkGenTotal?: number;
+  /** Cancel the bulk voice run (takes effect between lines). */
+  onCancelBulkGen?: () => void;
+}) {
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const helpRef = useRef<HTMLButtonElement | null>(null);
+  const closeShortcuts = () => {
+    setShortcutsOpen(false);
+    helpRef.current?.focus();
+  };
   const countsTitle = [
     `${EDITOR_COUNT_DEFS.ready}: ${readyCount}`,
     `${EDITOR_COUNT_DEFS.total}: ${total}`,
@@ -657,7 +813,31 @@ export function EditorStatusBar({
         )}
       </span>
       <span className="editor-status-mid">
-        {coverage < 1 || flagsCount > 0 ? (
+        {bulkGenerating ? (
+          <span className="editor-status-job" role="status">
+            <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+            <span className="tabular-nums">
+              {t("editor", "bulkGenNow")} {bulkGenDone ?? 0}/
+              {bulkGenTotal ?? 0}
+            </span>
+            {onCancelBulkGen ? (
+              <button
+                type="button"
+                onClick={onCancelBulkGen}
+                className="editor-status-job-cancel"
+                aria-label={t("editor", "cancelJob")}
+                title={`${t("editor", "cancelJob")} (Cancel — stops after the current line)`}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </span>
+        ) : verifying ? (
+          <span className="editor-status-job" role="status">
+            <Loader2 size={12} className="animate-spin" aria-hidden="true" />
+            {t("editor", "verifyingNow")}
+          </span>
+        ) : coverage < 1 || flagsCount > 0 ? (
           <>
             គុណភាពបកប្រែ {(coverage * 100).toFixed(1)}% · សញ្ញាបញ្ហា{" "}
             {flagsCount}{" "}
@@ -673,144 +853,8 @@ export function EditorStatusBar({
         )}
       </span>
       <span className="editor-status-right">
-        {verifying || bulkGenerating ? (
-          <span className="editor-status-busy" role="status">
-            <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-            {verifying
-              ? t("editor", "verifyingNow")
-              : `${t("editor", "bulkGenNow")} ${bulkGenDone ?? 0}/${bulkGenTotal ?? 0}`}
-          </span>
-        ) : null}
         <span className="editor-status-counts tabular-nums" title={countsTitle}>
           {readyCount}/{total} ready · {needsRetryCount} ត្រូវយកចិត្តទុកដាក់
-        </span>
-        <span className="editor-bell-wrap">
-          <button
-            ref={bellRef}
-            type="button"
-            onClick={() => setLogOpen((open) => !open)}
-            className="editor-bell-btn"
-            aria-haspopup="dialog"
-            aria-expanded={logOpen}
-            aria-label={t("editor", "logTitle")}
-            title={`${t("editor", "logTitle")} (Notification log — errors and toasts)`}
-          >
-            <Bell size={13} aria-hidden="true" />
-            {errorCount > 0 ? (
-              <span className="editor-bell-badge">{errorCount}</span>
-            ) : null}
-          </button>
-          {logOpen ? (
-            <div
-              ref={logPanelRef}
-              className="editor-notif-log"
-              role="log"
-              aria-label={t("editor", "logTitle")}
-            >
-              <div className="editor-notif-log-header">
-                <span>{t("editor", "logTitle")}</span>
-                <span className="editor-notif-log-header-actions">
-                  <button
-                    type="button"
-                    onClick={clearLog}
-                    className="editor-notif-log-clear"
-                    title={`${t("editor", "clearLog")} (Clear log)`}
-                  >
-                    <Trash2 size={12} aria-hidden="true" />
-                    {t("editor", "clearLog")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLogOpen(false)}
-                    className="editor-notif-log-close"
-                    aria-label={t("editor", "logClose")}
-                    title={`${t("editor", "logClose")} (Close — Esc)`}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                </span>
-              </div>
-              {log.length === 0 ? (
-                <p className="editor-notif-log-empty">
-                  {t("editor", "logEmpty")}
-                </p>
-              ) : (
-                <ul className="editor-notif-log-list">
-                  {orderedLog.map((entry) => (
-                    <li key={entry.id} className="editor-notif-log-item">
-                      <span aria-hidden="true">
-                        {entry.kind === "error" ? (
-                          <AlertTriangle size={13} />
-                        ) : entry.kind === "success" ? (
-                          <CheckCircle2 size={13} />
-                        ) : (
-                          <Info size={13} />
-                        )}
-                      </span>
-                      <span className="editor-notif-log-text">
-                        <span className="editor-notif-log-meta">
-                          <span className="editor-notif-log-kind">
-                            {entry.kind === "error"
-                              ? t("editor", "logKindError")
-                              : entry.kind === "success"
-                                ? t("editor", "logKindSuccess")
-                                : t("editor", "logKindInfo")}
-                          </span>
-                          <span className="editor-notif-log-time tabular-nums">
-                            {typeof entry.at === "number"
-                              ? new Date(entry.at).toLocaleTimeString([], {
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                  second: "2-digit",
-                                  hour12: false,
-                                })
-                              : ""}
-                          </span>
-                        </span>
-                        <span className="editor-notif-log-title">
-                          {entry.title}
-                        </span>
-                        {entry.message ? (
-                          <span className="editor-notif-log-message">
-                            {entry.message}
-                          </span>
-                        ) : null}
-                        {entry.details ? (
-                          <span className="editor-notif-log-details">
-                            {entry.details}
-                          </span>
-                        ) : null}
-                        {entry.action || entry.details ? (
-                          <span className="editor-notif-log-actions">
-                            {entry.action ? (
-                              <button
-                                type="button"
-                                onClick={() => entry.action?.onClick()}
-                                className="editor-notif-log-action-btn"
-                              >
-                                {entry.action.label}
-                              </button>
-                            ) : null}
-                            {entry.details ? (
-                              <button
-                                type="button"
-                                onClick={() => copyEntry(entry)}
-                                className="editor-notif-log-action-btn"
-                                title={`${t("editor", "logCopyDetails")} (Copy details)`}
-                              >
-                                <Copy size={11} aria-hidden="true" />
-                                {t("editor", "logCopyDetails")}
-                              </button>
-                            ) : null}
-                          </span>
-                        ) : null}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          ) : null}
         </span>
         <button
           ref={helpRef}
@@ -829,6 +873,7 @@ export function EditorStatusBar({
     </div>
   );
 }
+
 
 // ── Splitter ───────────────────────────────────────────────────────────────
 

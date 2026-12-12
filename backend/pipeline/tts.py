@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import math
 import random
 import re
+import subprocess
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +120,82 @@ TTS_SEGMENT_TIMEOUT = float(config.TTS_SEGMENT_TIMEOUT_SECONDS)
 TTS_BACKOFF_BASE = 5.0
 TTS_BACKOFF_CAP = 120.0
 
+# --- Edge TTS throttle (rate-limit pause fix) ---
+# Why this exists: Edge TTS (Microsoft's free voice service) rate-limits
+# when too many synthesis requests arrive at once. The TTS stage runs up
+# to TTS_CONCURRENCY (default 8) workers in parallel, so a burst of 8
+# requests can trip the limit at once; the old code then gave up on the
+# segment immediately and paused the whole job. The user must then click
+# Continue, which fires another burst and trips the limit again.
+# This throttle does two things instead:
+#   1. Pacing: at least TTS_THROTTLE_DELAY must pass between the START of
+#      one Edge call and the next, across ALL workers (shared lock). A
+#      call itself takes ~1-3s, so the added wall-clock cost is small
+#      (the gap overlaps with in-flight calls) while the burst is gone.
+#      0.5s caps call starts at 2/second. For a ~4000-line movie that is
+#      at most ~33 extra minutes spread over the whole run -- acceptable,
+#      because finishing without pausing matters more than speed.
+#   2. Rate-limit backoff: a 429 / RATE_LIMITED answer no longer fails
+#      the segment at once. It waits 30s, then 60s, then 120s and retries
+#      the SAME segment (up to TTS_RATE_LIMIT_MAX_RETRIES times). Only if
+#      the limit is still there after that does the segment fail and the
+#      job pause, exactly as before. The never-silent second pass still
+#      runs afterwards for segments that ultimately failed.
+# Both pieces are best-effort: if the pacing code itself ever errors, it
+# falls back to the old unpaced behaviour instead of crashing the stage.
+TTS_THROTTLE_DELAY = 0.5
+TTS_RATE_LIMIT_MAX_RETRIES = 3
+TTS_RATE_LIMIT_BACKOFFS = (30.0, 60.0, 120.0)
+TTS_RATE_LIMIT_BACKOFF_CAP = 120.0
+
+_EDGE_PACE_LOCKS: dict[int, asyncio.Lock] = {}
+_EDGE_LAST_CALL: dict[int, float] = {}
+
+
+def _is_rate_limited(last_error: TTSError | None) -> bool:
+    """True when an Edge failure is a rate limit (429 / quota)."""
+    return isinstance(last_error, TTSRateLimitError) or (
+        last_error is not None
+        and getattr(last_error, "kind", None) == "rate_limited"
+    )
+
+
+def _rate_limit_delay(retry_index: int, retry_after: float | None) -> float:
+    """Wait before a rate-limit retry: 30s, then 60s, then 120s.
+
+    A server Retry-After is honoured when it is longer, up to the cap.
+    """
+    index = min(max(0, int(retry_index)), len(TTS_RATE_LIMIT_BACKOFFS) - 1)
+    delay = TTS_RATE_LIMIT_BACKOFFS[index]
+    if retry_after is not None:
+        delay = max(delay, min(float(retry_after), TTS_RATE_LIMIT_BACKOFF_CAP))
+    return delay + random.uniform(0.0, 1.0)
+
+
+async def _pace_edge_call() -> None:
+    """Wait until TTS_THROTTLE_DELAY has passed since the last Edge call.
+
+    One shared lock per event loop serialises the gap check, so the gap
+    is enforced between call STARTS across all workers, not per worker.
+    Any error here falls back to no pacing -- never crashes the stage.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+        lock = _EDGE_PACE_LOCKS.get(id(loop))
+        if lock is None:
+            lock = asyncio.Lock()
+            _EDGE_PACE_LOCKS[id(loop)] = lock
+        async with lock:
+            last = _EDGE_LAST_CALL.get(id(loop))
+            now = loop.time()
+            if last is not None:
+                wait = TTS_THROTTLE_DELAY - (now - last)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            _EDGE_LAST_CALL[id(loop)] = loop.time()
+    except Exception:
+        LOGGER.debug("Edge TTS pacing skipped after error", exc_info=True)
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -134,6 +213,128 @@ def _gender_for_voice(voice: str | None, settings: dict) -> str | None:
     return None
 
 
+# --- Voice content check (silent-clip fix) ---
+# "File exists" is NOT "file has voice": _has_reusable_audio used to
+# accept any clip bigger than 512 bytes, synthesize_one only checked
+# ffprobe duration (a silent file still has a duration), and the export
+# gate only checked that the file exists -- so a silent, empty or
+# truncated clip passed every check and the exported video played
+# silence where that character speaks. These helpers LISTEN to the clip
+# instead. A real Khmer speech clip measures about -30..-10 dBFS RMS;
+# anything below -46 dBFS is effectively silence (room tone / an empty
+# file). The duration floor is 0.1 s (v2): a one-word Khmer exclamation
+# such as "ហា!" is complete at 0.20-0.29 s, so a 0.3 s floor wrongly
+# rejected real speech. The floor only needs to catch empty/degenerate
+# files (~0-0.05 s); silence is caught by the -46 dBFS RMS check and
+# emptiness by the 1 KB size check. Thresholds match the
+# repair-silent-voice diagnostic script (v3).
+VOICE_CHECK_SILENT_DBFS = -46.0
+VOICE_CHECK_MIN_BYTES = 1024
+VOICE_CHECK_MIN_SECONDS = 0.1
+
+
+def _wav_rms_dbfs(path: Path) -> tuple[float | None, float | None]:
+    """(duration_seconds, RMS dBFS) for a PCM WAV file.
+
+    Returns (None, None) when the file is not a readable PCM WAV (other
+    formats fall back to ffmpeg). Uses audioop (C speed, ~0.1 ms per
+    clip) when available; on Python 3.13+, where audioop was removed,
+    falls back to a pure-Python RMS over the full clip (~5 ms).
+    """
+    try:
+        with wave.open(str(path), "rb") as wav:
+            n_frames = wav.getnframes()
+            rate = wav.getframerate()
+            width = wav.getsampwidth()
+            if n_frames <= 0 or rate <= 0:
+                return 0.0, -99.0
+            raw = wav.readframes(n_frames)
+    except Exception:
+        return None, None
+    if width not in (1, 2, 4):
+        return None, None
+    duration = n_frames / float(rate)
+    full_scale = {1: 128.0, 2: 32768.0, 4: 2147483648.0}[width]
+    audioop_mod = None
+    if width in (2, 4):
+        try:
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import audioop as audioop_mod
+        except Exception:
+            audioop_mod = None
+    if audioop_mod is not None:
+        rms = audioop_mod.rms(raw, width)
+    elif width == 2:
+        samples = memoryview(raw).cast("h")
+        sq = 0.0
+        for sample in samples:
+            sq += float(sample) * float(sample)
+        rms = math.sqrt(sq / len(samples)) if len(samples) else 0.0
+    elif width == 1:
+        # 8-bit WAV samples are unsigned, centred on 128.
+        sq = 0.0
+        for byte in raw:
+            value = float(byte) - 128.0
+            sq += value * value
+        rms = math.sqrt(sq / len(raw)) if raw else 0.0
+    else:
+        # 32-bit WAV and no audioop: let the ffmpeg fallback measure it.
+        return None, None
+    if rms <= 0:
+        return duration, -99.0
+    return duration, 20 * math.log10(rms / full_scale)
+
+
+def _ffmpeg_mean_dbfs(path: Path) -> float | None:
+    """Mean loudness in dBFS via ffmpeg volumedetect, or None if ffmpeg
+    is unavailable or cannot read the file. Used for non-WAV clips
+    (mp3) that the stdlib wave module cannot open."""
+    exe = media.ffmpeg()
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [exe, "-hide_banner", "-loglevel", "info",
+             "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception:
+        return None
+    match = re.search(r"mean_volume:\s*(-?[\d.]+)\s*dB", proc.stderr or "")
+    if match:
+        return float(match.group(1))
+    return -99.0
+
+
+def _clip_has_voice(path) -> bool:
+    """True only when the clip file really contains audible speech.
+
+    A file that exists, is big enough and has a duration can still be
+    silent (Edge TTS returning empty audio, a truncated write, a zeroed
+    file). Such a clip must never be reused, stored as ready, or
+    exported -- everywhere this is used it is treated as missing voice.
+    """
+    try:
+        clip = Path(path)
+        if not clip.is_file() or clip.stat().st_size < VOICE_CHECK_MIN_BYTES:
+            return False
+    except OSError:
+        return False
+    duration, rms_dbfs = _wav_rms_dbfs(clip)
+    if duration is None:
+        # Not a readable WAV (e.g. mp3): measure with ffmpeg instead.
+        duration = media.clip_duration(clip)
+        if duration is None:
+            return False
+        rms_dbfs = _ffmpeg_mean_dbfs(clip)
+        if rms_dbfs is None:
+            return False
+    return duration >= VOICE_CHECK_MIN_SECONDS and rms_dbfs >= VOICE_CHECK_SILENT_DBFS
+
+
 def _has_reusable_audio(project_root: Path, segment: dict) -> bool:
     if segment.get("tts_status") != "ready" or not segment.get("tts_path"):
         return False
@@ -141,9 +342,15 @@ def _has_reusable_audio(project_root: Path, segment: dict) -> bool:
     if not path.is_absolute():
         path = project_root / path
     try:
-        return path.is_file() and path.stat().st_size > 512
+        if not path.is_file() or path.stat().st_size <= 512:
+            return False
     except OSError:
         return False
+    # A file that exists is NOT proof it has a voice in it: a silent,
+    # empty or truncated clip used to pass this check and be reused
+    # forever, so the export played silence where that character speaks.
+    # Listen to the clip before reusing it.
+    return _clip_has_voice(path)
 
 
 def _voice_for_speaker(speaker: dict, settings: dict) -> str:
@@ -205,7 +412,9 @@ async def _edge_attempts(
     # tts_edge.synthesize()'s 20s default, so on a slow connection every
     # attempt died at 20s and the segment burned its whole budget retrying.
     call_timeout = float(config.TTS_EDGE_CALL_TIMEOUT_SECONDS)
+    rate_limit_retries = 0
     for attempt in range(TTS_MAX_ATTEMPTS):
+        await _pace_edge_call()
         if sem is None:
             ok = await tts_edge.synthesize(
                 text, voice, mp3, rate=rate, pitch=pitch, timeout=call_timeout
@@ -218,20 +427,37 @@ async def _edge_attempts(
         if ok:
             return True, None
         last_error = getattr(tts_edge, "last_error", None)
-        if isinstance(last_error, TTSRateLimitError) or (
-            last_error is not None and getattr(last_error, "kind", None) == "rate_limited"
-        ):
-            # Rate limit / dead quota: never retry here. Retrying a 429 up
-            # to 5 times with up-to-120s backoffs hammers a dead quota and
-            # delays the job pause that synthesize_split (and the worker)
-            # must trigger. Return at once so the caller raises
-            # TTSRateLimitError and the job pauses. Only timeout/network
-            # kinds keep the 5-attempt retry below.
+        if _is_rate_limited(last_error):
+            # Rate limit: wait it out and retry the SAME segment instead
+            # of failing it at once and pausing the whole job. A short
+            # limit window (tens of seconds) now clears inside the
+            # segment instead of stopping the movie. Only after all
+            # backoff retries are spent does this fall through to the
+            # old behaviour: the caller raises TTSRateLimitError and
+            # the job pauses, which is the correct safety valve for a
+            # genuinely dead quota. Timeout/network kinds keep their
+            # existing 5-attempt retry below.
+            if rate_limit_retries >= TTS_RATE_LIMIT_MAX_RETRIES:
+                LOGGER.warning(
+                    "Edge TTS still rate-limited for segment %s after %d "
+                    "backoff retries; giving up so the job can pause",
+                    idx,
+                    rate_limit_retries,
+                )
+                break
+            retry_after = last_error.retry_after if last_error is not None else None
+            delay = _rate_limit_delay(rate_limit_retries, retry_after)
+            rate_limit_retries += 1
             LOGGER.warning(
-                "Edge TTS rate-limited for segment %s; not retrying",
+                "Edge TTS rate-limited for segment %s; waiting %.0fs "
+                "before retry %d/%d",
                 idx,
+                delay,
+                rate_limit_retries,
+                TTS_RATE_LIMIT_MAX_RETRIES,
             )
-            break
+            await asyncio.sleep(delay)
+            continue
         if last_error is not None and not last_error.retryable:
             # Permanent error (bad voice/text): fail fast after 1 attempt.
             LOGGER.warning(
@@ -293,6 +519,23 @@ def _safe_tts_error(last_error: TTSError | None) -> TTSError:
     )
 
 
+async def _ensure_clip_has_voice(project_id: str, rel_path_str: str, idx: int) -> None:
+    """Raise TTSError when a just-synthesised clip has no audible speech.
+
+    A silent clip must fail here -- retried by the worker, then by the
+    never-silent second pass -- and never be stored as ready. Otherwise
+    the stage reports success and the export plays silence.
+    """
+    clip = Path(rel_path_str)
+    if not clip.is_absolute():
+        clip = project_dir(project_id).parent.parent / clip
+    if not await asyncio.to_thread(_clip_has_voice, clip):
+        raise TTSError(
+            f"សំឡេងដែលបានបង្កើតសម្រាប់ប្រយោគទី {idx + 1} គឺស្ងាត់ឬទទេ។",
+            kind="invalid",
+        )
+
+
 async def synthesize_split(
     project_id: str,
     segment: dict,
@@ -328,7 +571,7 @@ async def synthesize_split(
         if ok:
             duration = await asyncio.to_thread(media.clip_duration, mp3)
             if duration and duration > slot * MAX_STRETCH:
-                faster = _faster_rate(params["rate"])
+                faster = _fitting_rate(params["rate"], duration, slot)
                 faster_ok, faster_error = await _guarded_attempts(faster)
                 if faster_ok:
                     faster_duration = await asyncio.to_thread(media.clip_duration, mp3)
@@ -348,7 +591,9 @@ async def synthesize_split(
                 )
         if duration is not None:
             wav = out_dir / f"seg_{idx}.wav"
-            return await _normalize_result(project_id, mp3, wav, duration)
+            result = await _normalize_result(project_id, mp3, wav, duration)
+            await _ensure_clip_has_voice(project_id, result[0], idx)
+            return result
 
     if not config.DEMO_ENABLED:
         raise _safe_tts_error(last_error)
@@ -356,7 +601,9 @@ async def synthesize_split(
     make_demo_tone(
         wav, duration=slot, voice=voice
     )
-    return rel_path(project_id, wav), slot
+    demo_path = rel_path(project_id, wav)
+    await _ensure_clip_has_voice(project_id, demo_path, idx)
+    return demo_path, slot
 
 
 async def synthesize_one(
@@ -386,6 +633,29 @@ def _faster_rate(rate: str) -> str:
     match = re.match(r"\s*([+-]?\d+)\s*%", rate or "")
     base = int(match.group(1)) if match else 0
     return f"+{min(100, base + 30)}%"
+
+
+def _fitting_rate(rate: str, duration: float, slot: float) -> str:
+    """Compute the Edge TTS rate that makes `duration` fit inside `slot`.
+
+    The rate is a percentage speedup: +100% speaks twice as fast, so a line
+    that is `needed = duration / slot` times too long needs a rate of
+    (needed - 1) * 100 points above the preset's base rate (adult +0%,
+    child +8%, elder -6%), capped at +100% — Edge's practical maximum,
+    the same cap `_faster_rate` uses.
+
+    The old fixed +30% retry was too weak for Khmer lines, which run
+    longer than the Chinese originals: a line 2.5x its slot only fell to
+    ~1.9x after +30%, still over the render's 2.0x atempo cap, so it
+    overflowed into the next line's time and drifted out of sync. The
+    computed rate (adult, 2.5x -> +100%) brings the audio close to its
+    window, so the render needs little or no extra atempo.
+    """
+    match = re.match(r"\s*([+-]?\d+)\s*%", rate or "")
+    base = int(match.group(1)) if match else 0
+    needed = duration / slot if slot and slot > 0 else 1.0
+    target = min(100, base + int((needed - 1) * 100))
+    return f"+{target}%" if target >= 0 else f"{target}%"
 
 
 def _slot_duration(segment: dict) -> float:
@@ -521,6 +791,16 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
         if full:
             await _flush_writes()
 
+    # v3.0: listening to every existing clip (4635 WAV reads) on the
+    # event loop froze the API for the whole scan. Do it in a thread.
+    reusable_ids = await asyncio.to_thread(
+        lambda: {
+            seg["id"]
+            for seg in segments
+            if seg["id"] not in unassigned_ids
+            and _has_reusable_audio(project_root, seg)
+        }
+    )
     for seg in segments:
         if seg["id"] in unassigned_ids:
             add_flag(
@@ -531,7 +811,7 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
             )
             state["processed"] += 1
             continue
-        if _has_reusable_audio(project_root, seg):
+        if seg["id"] in reusable_ids:
             duration = seg.get("tts_duration")
             raw_path = Path(seg["tts_path"])
             clip = raw_path if raw_path.is_absolute() else project_root / raw_path
@@ -584,7 +864,7 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
         # Never discard audio that already exists on disk: keep the previous
         # clip (and its duration) and only flag the failure for re-synthesis.
         # tts_path is cleared only when there is no usable file to keep.
-        if _has_reusable_audio(project_root, seg):
+        if seg["id"] in reusable_ids:
             # Restore the status the worker moved to "synthesizing" so the
             # kept clip still counts as reusable on the next run.
             update_segment(seg["id"], tts_status="ready")
@@ -710,6 +990,22 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
     # Flush any batched checkpoints before the quota/cancel checks below,
     # so a pause or cancel never loses completed segments.
     await _flush_writes()
+    # P0 (never-silent fix): a second pass over the segments that failed in
+    # the first pass. Transient Edge TTS / network failures are the most
+    # common cause of missing voice, and the first pass only retries once
+    # on timeout. Without this, the stage "completes" with silent lines and
+    # the user only discovers them by watching the exported video.
+    # Skipped when the run was cancelled or hit a rate limit: a quota pause
+    # must not burn retries against a dead quota.
+    failed_first_pass = [seg for seg in pending if seg.get("tts_status") == "error"]
+    if failed_first_pass and not quota_hit.is_set() and pid not in cancelled:
+        LOGGER.warning(
+            "Voice synthesis: retrying %d failed segment(s) in a second pass",
+            len(failed_first_pass),
+        )
+        await asyncio.sleep(TTS_TIMEOUT_RETRY_DELAY)
+        await asyncio.gather(*(worker(seg) for seg in failed_first_pass))
+        await _flush_writes()
     if pid in cancelled:
         raise asyncio.CancelledError
     if quota_hit.is_set():
@@ -749,14 +1045,20 @@ async def run(project: dict, report: Reporter) -> dict[str, Any]:
     # Summarise the run for the caller (export auto-fix needs to know WHY
     # the voice is still missing, not just that the stage "completed"):
     # jobs.py ignores the return value, so this is backwards-compatible.
+    # Only segments that are STILL failed at the end count: a line that
+    # failed in the first pass but succeeded in the second pass is fixed,
+    # not failed (the errors list is append-only, so filter it by the
+    # segments whose final status is still "error").
+    still_failed_idx = {seg["idx"] for seg in segments if seg.get("tts_status") == "error"}
+    final_errors = [(idx, err, kind) for idx, err, kind in errors if idx in still_failed_idx]
     errors_by_kind: dict[str, int] = {}
-    for _idx, _error, kind in errors:
+    for _idx, _error, kind in final_errors:
         errors_by_kind[kind] = errors_by_kind.get(kind, 0) + 1
     summary = {
         "done": state["done"],
-        "failed": len(errors),
+        "failed": len(still_failed_idx),
         "errors_by_kind": errors_by_kind,
-        "first_error": errors[0][1] if errors else None,
+        "first_error": final_errors[0][1] if final_errors else None,
         # Effective Edge concurrency at the end of the run: the adaptive
         # gate may have halved it after repeated timeouts (8 -> 4 -> 2
         # -> 1). The auto-fix panel reports this so the user can see the

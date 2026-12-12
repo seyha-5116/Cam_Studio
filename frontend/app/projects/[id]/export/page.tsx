@@ -147,8 +147,17 @@ export default function ExportPage() {
     total: number;
     blocking: boolean;
     translation_issues: number;
+    voice_missing?: number;
+    missing_voice?: number;
+    source_missing?: boolean;
+    source_present?: boolean;
+    background_present?: boolean;
+    voice_present?: number;
+    voice_total?: number;
     flags?: Array<{ segment_id: number; kind: string; reason?: string }>;
   } | null>(null);
+  const [regeneratingVoice, setRegeneratingVoice] = useState(false);
+  const [relinking, setRelinking] = useState(false);
   const [deleteAfterDownload, setDeleteAfterDownload] = useState(true);
   // Phase 1 — Copyright Risk Check: loaded on page load and on every
   // readiness check. Never auto-ticked, never hard-blocks export.
@@ -256,16 +265,73 @@ export default function ExportPage() {
     };
   }, [payload]);
 
-  const missingAudioCount = useMemo(
-    () =>
+  const missingAudioCount = useMemo(() => {
+    const fromSegments =
       payload?.segments.filter(
         (segment) =>
           !segment.non_dialogue &&
           Boolean(segment.text_km_final?.trim()) &&
           !segment.audio_url
-      ).length ?? 0,
-    [payload]
-  );
+      ).length ?? 0;
+    // v3.0: the backend's on-disk voice check wins when present — a line
+    // can have audio_url in the DB while its file was deleted.
+    const fromCoverage = coverage?.voice_missing ?? coverage?.missing_voice ?? 0;
+    return Math.max(fromSegments, fromCoverage);
+  }, [payload, coverage]);
+
+  const regenerateMissingVoice = async () => {
+    if (!id || regeneratingVoice) return;
+    setRegeneratingVoice(true);
+    try {
+      const result = await api.regenerateMissingVoice(id);
+      // v3.0 backend recover-voice runs in background; poll until done/paused.
+      let status = result.status;
+      for (let i = 0; i < 720 && status === "running"; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        const st = await api.recoverVoiceStatus(id).catch(() => null);
+        if (!st) break;
+        status = st.status;
+        if (status === "paused" || status === "failed") {
+          toast("info", st.error_km || "ការបង្កើតសំឡេងបានផ្អាក — ចុចប៊ូតុងនេះម្តងទៀតដើម្បីបន្ត។", "បង្កើតសំឡេងដែលខ្វះ");
+          break;
+        }
+      }
+      const [current, latest] = await Promise.all([api.coverage(id), api.getProject(id)]);
+      setCoverage(current);
+      setPayload(latest);
+      toast(
+        "success",
+        status === "running"
+          ? "កំពុងបង្កើតសំឡេងដែលខ្វះនៅខាងក្រោយ — ទំព័រនេះនឹងធ្វើបច្ចុប្បន្នភាពដោយខ្លួនឯង។"
+          : `បានបង្កើតសំឡេងដែលខ្វះរួចរាល់${typeof result.generated === "number" ? ` (${result.generated} ប្រយោគ)` : ""}។`,
+        "បង្កើតសំឡេងដែលខ្វះ",
+      );
+    } catch (err) {
+      toast("error", serverErrorText(err, "បង្កើតសំឡេងដែលខ្វះមិនបានសម្រេច"), "បង្កើតសំឡេងដែលខ្វះ", {
+        action: { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void regenerateMissingVoice() },
+      });
+    } finally {
+      setRegeneratingVoice(false);
+    }
+  };
+
+  const relinkSource = async (file: File) => {
+    if (!id || relinking) return;
+    setRelinking(true);
+    try {
+      await api.relinkSource(id, file);
+      const [current, latest] = await Promise.all([api.coverage(id), api.getProject(id)]);
+      setCoverage(current);
+      setPayload(latest);
+      toast("success", "បានភ្ជាប់វីដេអូដើមមកវិញហើយ។", "ភ្ជាប់វីដេអូឡើងវិញ");
+    } catch (err) {
+      toast("error", serverErrorText(err, "ភ្ជាប់វីដេអូឡើងវិញមិនបានសម្រេច"), "ភ្ជាប់វីដេអូឡើងវិញ", {
+        action: { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void relinkSource(file) },
+      });
+    } finally {
+      setRelinking(false);
+    }
+  };
 
   // F6: keep refreshing while the tab is visible until the missing-audio
   // count hits 0 (that stops this effect), with backoff 5s → 10s → 20s →
@@ -392,15 +458,34 @@ export default function ExportPage() {
     }
   };
 
-  const repairTranslationIssues = async () => {
+  const repairTranslationIssues = async (segmentIds?: number[]) => {
     if (!id || repairingIssues) return;
     setRepairingIssues(true);
     try {
-      const result = await api.repairTranslationIssues(id);
+      const result = await api.repairTranslationIssues(id, segmentIds);
       // Per-line results (fixed / passed / still needs a human with the
       // reason) — read defensively because lib/types does not declare it yet.
       const details = (result as unknown as { details?: RepairDetails }).details;
       if (details) setRepairResult(details);
+      else if (result.fixed_line_numbers || result.fixed_lines || result.needs_human) {
+        setRepairResult({
+          fixed: (result.fixed_line_numbers ?? result.fixed_lines ?? []).map((idx) => ({ idx })),
+          needs_human: result.needs_human ?? [],
+        });
+      }
+      if (result.failed_segment_ids?.length) {
+        toast(
+          "info",
+          `មាន ${result.failed_segment_ids.length} ប្រយោគដែល AI ឆ្លើយមិនបាន — ចុច Retry ដើម្បីពិនិត្យតែប្រយោគទាំងនោះឡើងវិញ។`,
+          "AI ពិនិត្យមិនទាន់ចប់",
+          {
+            action: {
+              label: "Retry តែដែលបរាជ័យ",
+              onClick: () => void repairTranslationIssues(result.failed_segment_ids),
+            },
+          }
+        );
+      }
       const [current, latest] = await Promise.all([
         api.coverage(id),
         api.getProject(id),
@@ -432,10 +517,9 @@ export default function ExportPage() {
         toast("info", reprocessError, "ត្រូវការ Resume");
       }
     } catch (err) {
-      toast(
-        "error",
-        serverErrorText(err, "ការជួសជុលប្រយោគមិនបានសម្រេច")
-      );
+      toast("error", serverErrorText(err, "ការជួសជុលប្រយោគមិនបានសម្រេច"), "ពិនិត្យ AI បរាជ័យ", {
+        action: { label: "ព្យាយាមម្តងទៀត (Retry)", onClick: () => void repairTranslationIssues() },
+      });
     } finally {
       setRepairingIssues(false);
     }
@@ -678,12 +762,70 @@ export default function ExportPage() {
               ? `ខ្វះសំឡេងខ្មែរសម្រាប់ ${missingAudioCount} ប្រយោគ។ ជួសជុលស្វ័យប្រវត្តិនឹងបង្កើតសំឡេងទាំងនោះពេលអ្នកចុចនាំចេញ។`
               : `ខ្វះសំឡេងខ្មែរសម្រាប់ ${missingAudioCount} ប្រយោគ។ សូមបង្កើតសំឡេងឡើងវិញ មុននាំចេញ។`}
           </span>
+          <button
+            type="button"
+            onClick={() => void regenerateMissingVoice()}
+            disabled={regeneratingVoice}
+            className="btn btn-soft btn-sm ml-auto"
+            title="Regenerate only the missing voice lines"
+          >
+            {regeneratingVoice ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+            <span className="font-khmer">បង្កើតតែសំឡេងដែលខ្វះ ({missingAudioCount})</span>
+          </button>
           <Link
             href={`/projects/${id}/editor`}
-            className="ml-auto font-khmer underline-offset-4 hover:underline"
+            className="font-khmer underline-offset-4 hover:underline"
           >
             បើក Editor
           </Link>
+        </div>
+      )}
+
+      {coverage?.background_present === false && coverage?.source_present !== false && payload && (
+        <div className="mb-5 flex flex-wrap items-center gap-2 rounded-2xl border border-amber-400/20 bg-amber-400/[0.05] px-4 py-3 text-[12px] text-amber-100/80">
+          <TriangleAlert size={14} />
+          <span className="font-khmer">រកមិនឃើញសំឡេងផ្ទៃក្រោយ (background) ទេ — សូមបង្កើតវាឡើងវិញពីវីដេអូដើម មុននាំចេញ។</span>
+          <button
+            type="button"
+            className="btn btn-soft btn-sm ml-auto"
+            title="Regenerate background audio (Separate stage only)"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await api.regenerateBackground(id);
+                  toast("success", "កំពុងបង្កើតសំឡេងផ្ទៃក្រោយឡើងវិញនៅខាងក្រោយ។", "សំឡេងផ្ទៃក្រោយ");
+                } catch (err) {
+                  toast("error", serverErrorText(err, "បង្កើតសំឡេងផ្ទៃក្រោយមិនបានសម្រេច"), "សំឡេងផ្ទៃក្រោយ");
+                }
+              })();
+            }}
+          >
+            <RefreshCw size={13} />
+            <span className="font-khmer">បង្កើតសំឡេងផ្ទៃក្រោយឡើងវិញ</span>
+          </button>
+        </div>
+      )}
+
+      {(coverage?.source_missing || coverage?.source_present === false || !payload?.project?.video_url) && payload && (
+        <div className="mb-5 flex flex-wrap items-center gap-2 rounded-2xl border border-rose-400/25 bg-rose-400/[0.06] px-4 py-3 text-[12px] text-rose-100/85">
+          <TriangleAlert size={14} />
+          <span className="font-khmer">
+            រកមិនឃើញឯកសារវីដេអូដើមទេ — វាអាចត្រូវបានលុបចេញពីថាស។ សូមផ្ទុកវីដេអូដើមឡើងវិញ ដើម្បីនាំចេញវីដេអូបាន។ (Source video file is missing.)
+          </span>
+          <label className="btn btn-soft btn-sm ml-auto cursor-pointer" title="Re-upload the original video file">
+            <span className="font-khmer">{relinking ? "កំពុងផ្ទុកឡើង…" : "ផ្ទុកវីដេអូដើមឡើងវិញ (Relink)"}</span>
+            <input
+              type="file"
+              accept="video/*,.mkv,.avi,.mov,.mp4,.webm"
+              className="hidden"
+              disabled={relinking}
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = "";
+                if (file) void relinkSource(file);
+              }}
+            />
+          </label>
         </div>
       )}
 
@@ -1261,7 +1403,7 @@ export default function ExportPage() {
                 {coverage ? (
                   <>
                     <span className="font-khmer">
-                      ឆ្លងកាត់ {exportSafeCount}/{coverage.total} ប្រយោគ · អក្សរខ្មែរ {coverage.missing === 0 ? "100%" : `${((coverage.coverage * 100).toFixed(1))}%`}
+                      ឆ្លងកាត់ {exportSafeCount}/{coverage.total} ប្រយោគ · អក្សរខ្មែរ {coverage.missing === 0 && missingAudioCount === 0 ? "100%" : `${((coverage.coverage * 100).toFixed(1))}%`}{missingAudioCount > 0 ? ` · ខ្វះសំឡេង ${missingAudioCount}` : ""}
                     </span>
                     {incomplete && <span className="font-khmer text-amber-300/80">ត្រូវកែ {coverage.translation_issues}</span>}
                   </>
@@ -1288,7 +1430,7 @@ export default function ExportPage() {
                   <div className="mt-3 flex flex-wrap gap-2">
                     <button
                       type="button"
-                      onClick={repairTranslationIssues}
+                      onClick={() => void repairTranslationIssues()}
                       disabled={repairingIssues || checkingReady}
                       className="btn btn-primary btn-sm disabled:cursor-not-allowed disabled:opacity-60"
                     >
@@ -1340,10 +1482,22 @@ export default function ExportPage() {
                           </li>
                         ))}
                       </ul>
-                      <Link href={`/projects/${id}/editor?issues=1`} className="btn btn-soft btn-sm mt-2">
-                        <TriangleAlert size={13} />
-                        <span className="font-khmer">បើកប្រយោគទាំងនេះក្នុង Editor</span>
-                      </Link>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void repairTranslationIssues()}
+                          disabled={repairingIssues}
+                          className="btn btn-soft btn-sm"
+                          title="Retry the AI check for the remaining lines only"
+                        >
+                          {repairingIssues ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                          <span className="font-khmer">ពិនិត្យ AI ម្តងទៀត (Retry failed)</span>
+                        </button>
+                        <Link href={`/projects/${id}/editor?issues=1`} className="btn btn-ghost btn-sm">
+                          <TriangleAlert size={13} />
+                          <span className="font-khmer">បើកប្រយោគទាំងនេះក្នុង Editor</span>
+                        </Link>
+                      </div>
                     </div>
                   )}
                   {repairResult.skipped ? (

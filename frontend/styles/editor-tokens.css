@@ -1,21 +1,25 @@
-/* CamDub editor brand tokens (Phase 1 of the editor UI rebuild).
+/* CamDub editor brand tokens (Phase 1 of the editor UI rebuild,
+ * aligned to the v3 spec 2026-12-11).
  *
  * Scoped under `.editor-shell` so other pages keep the existing theme.
  * Mirrors `lib/editorTokens.ts` — keep the two in sync.
  *
  * Rules: no backdrop-filter / blur / heavy shadows on rows (shadows only on
  * floating menus); motion 120–160ms; prefers-reduced-motion is handled by the
- * global rule in `app/globals.css`.
+ * global rule in `app/globals.css`. One accent (teal); amber for warnings,
+ * danger for needs-retry, success only as small check icons.
  */
 
 .editor-shell {
-  /* Brand colours */
+  /* Brand colours — dark neutral blue-ink (NOT green-black) */
   --editor-ink: #0a0e1a;
-  --editor-panel: #121a2e;
-  --editor-raised: #18223b;
-  --editor-border: #2a3555;
-  --editor-text: #ffffff;
-  --editor-text-secondary: #9aa6c0;
+  --editor-panel: #0f1626;
+  --editor-raised: #141c30;
+  --editor-surface-3: #1b2540;
+  --editor-border: #26314d;
+  --editor-text: #f4f7fb;
+  --editor-text-secondary: #aab4cc;
+  --editor-text-muted: #7c88a6;
   --editor-primary: #19e3c1;
   --editor-primary-ink: #04241c;
   --editor-amber: #ffb547;
@@ -29,15 +33,21 @@
   --editor-control-h: 32px;
   --editor-control-h-lg: 40px;
   --editor-chip-h: 24px;
+  --editor-topbar-h: 48px;
+  --editor-actionbar-h: 44px;
+  --editor-statusbar-h: 28px;
+  --editor-rail-width: 56px;
+  --editor-rail-width-expanded: 220px;
+  --editor-inspector-width: 320px;
 
   /* Typography */
   --editor-font-sans: "Poppins", "Kantumruy Pro", "Noto Sans Khmer", system-ui, sans-serif;
   --editor-font-khmer: "Kantumruy Pro", "Battambang", "Noto Sans Khmer", sans-serif;
   --editor-font-size-body: 14px;
-  --editor-font-size-khmer-line: 16px;
+  --editor-font-size-khmer-line: 17px;
   --editor-font-size-secondary: 13px;
   --editor-font-size-min: 12px;
-  --editor-line-height-khmer: 1.6;
+  --editor-line-height-khmer: 1.65;
 
   /* Motion (120–160ms) */
   --editor-motion: 140ms;
@@ -46,22 +56,22 @@
   /* Shadow — floating menus ONLY, never on rows */
   --editor-shadow-menu: 0 16px 48px -12px rgba(0, 0, 0, 0.8);
 
-  /* Speaker palette (8, AA on dark) */
-  --editor-speaker-0: #19e3c1;
-  --editor-speaker-1: #38bdf8;
+  /* Speaker palette (8, AA on dark) — always show the speaker name too */
+  --editor-speaker-0: #5aa9ff;
+  --editor-speaker-1: #ff7eb6;
   --editor-speaker-2: #ffb547;
-  --editor-speaker-3: #f472b6;
-  --editor-speaker-4: #a78bfa;
-  --editor-speaker-5: #a3e635;
-  --editor-speaker-6: #fb923c;
-  --editor-speaker-7: #fb7185;
+  --editor-speaker-3: #a78bfa;
+  --editor-speaker-4: #34d399;
+  --editor-speaker-5: #ff8a5c;
+  --editor-speaker-6: #22d3ee;
+  --editor-speaker-7: #e5e56b;
 
   /* Layout variables — set from the shell store (useEditorShellStore) */
   --editor-left-width: 420px;
   --editor-dock-height: 260px;
 }
 
-/* Khmer line-height inside the editor shell, never below 1.6. */
+/* Khmer line-height inside the editor shell, never below 1.65. */
 .editor-shell .font-khmer {
   line-height: var(--editor-line-height-khmer);
 }

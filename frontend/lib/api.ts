@@ -32,12 +32,61 @@ export const API_BASE = (
 export class ApiError extends Error {
   status: number;
   details: unknown;
-  constructor(message: string, status = 0, details?: unknown) {
+  /** Machine-readable backend error code, when the API provides one. */
+  code: string | null;
+  constructor(message: string, status = 0, details?: unknown, code: string | null = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.details = details;
+    this.code = code;
   }
+}
+
+/** v3.0 honest coverage / repair / recovery contracts (all fields beyond
+ * the originals are optional — the UI must stay correct against an older
+ * backend that omits them, and must never claim 100% when a missing
+ * count is present and > 0). */
+export interface CoverageResult {
+  coverage: number;
+  missing: number;
+  total: number;
+  translation_issues: number;
+  flags: SegmentFlag[];
+  blocking: boolean;
+  /** Dialogue lines whose voice FILE is missing on disk. */
+  voice_missing?: number;
+  missing_voice?: number;
+  dialogue_total?: number;
+  dialogue_ready?: number;
+  source_missing?: boolean;
+  background_missing?: boolean;
+  voice_total?: number;
+  voice_present?: number;
+  voice_adoptable?: number;
+  voice_missing_line_numbers?: number[];
+  source_present?: boolean;
+  background_present?: boolean;
+}
+
+export interface RepairResult {
+  ok: boolean;
+  reviewed: number;
+  changed: number;
+  locked: number;
+  remaining: number;
+  reprocess_started: boolean;
+  coverage: number;
+  fixed?: number;
+  fixed_lines?: number[];
+  fixed_line_numbers?: number[];
+  failed_segment_ids?: number[];
+  failed_batches?: Array<{ batch_index: number; segment_ids: number[]; line_numbers: number[]; error_kind: string; message_km: string }>;
+  needs_human_line_numbers?: number[];
+  error_km?: string | null;
+  remaining_lines?: number[];
+  needs_human?: Array<{ idx: number; segment_id?: number; kinds?: string[]; reason?: string }>;
+  details?: unknown;
 }
 
 export type ExportOptions = {
@@ -106,7 +155,9 @@ export function assetUrl(path: string | null | undefined): string {
 async function request<T>(path: string, init?: RequestInit, timeoutMs = 60000): Promise<T> {
   let res: Response;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // timeoutMs <= 0 means "no client timeout" (movie uploads): aborting a
+  // large upload at 60s was reported to the user as a "port 8000" error.
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
     const headers: Record<string, string> = { ...(init?.headers as Record<string, string> | undefined) };
     if (init?.body && !(init.body instanceof FormData) && !headers["Content-Type"] && !headers["content-type"]) {
@@ -121,18 +172,19 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 60000): 
   } catch (e) {
     if ((e as Error)?.name === "AbortError") {
       throw new ApiError(
-        "ការភ្ជាប់ទៅ backend យូរពេក (timeout)។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000 រួចព្យាយាមម្តងទៀត។"
+        "Backend ឆ្លើយយឺតពេក (timeout) — ការងារអាចនៅតែដំណើរការនៅខាងក្រោយ។ សូមរង់ចាំបន្តិច រួចព្យាយាមម្តងទៀត។ (The backend took too long to answer; the job may still be running.)"
       );
     }
     throw new ApiError(
-      "មិនអាចភ្ជាប់ទៅ backend បានទេ។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000។"
+      "មិនអាចភ្ជាប់ទៅ backend បានទេ — សូមប្រាកដថា CamDub backend កំពុងដំណើរការ រួចព្យាយាមម្តងទៀត។ (Cannot reach the CamDub backend — make sure it is running, then retry.)"
     );
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
   if (!res.ok) {
     let message = `មានបញ្ហា (${res.status})`;
     let details: unknown;
+    let code: string | null = null;
     // Clone before parsing: if the body is not JSON, res.json() consumes it
     // and a second read would fail. The clone lets us fall back to raw text.
     const textClone = res.clone();
@@ -140,8 +192,16 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 60000): 
       const data = await res.json();
       // Keep the whole parsed body so callers reading err.details.detail work.
       details = data;
-      if (typeof data?.detail === "string") message = data.detail;
-      else if (data?.detail?.message) message = data.detail.message;
+      // v3.0 error contract: {code, message_km|message} at top level or
+      // nested under FastAPI's detail. Prefer the Khmer message; keep the
+      // code so the UI can offer the right Retry action.
+      const body = (data?.detail && typeof data.detail === "object" && !Array.isArray(data.detail))
+        ? { ...data, ...data.detail }
+        : data;
+      code = typeof body?.code === "string" ? body.code : null;
+      if (typeof body?.message_km === "string" && body.message_km) message = body.message_km;
+      else if (typeof data?.detail === "string") message = data.detail;
+      else if (typeof body?.message === "string" && body.message) message = body.message;
       else if (Array.isArray(data?.detail)) message = data.detail[0]?.msg || message;
       else if (data?.detail != null) {
         const raw = JSON.stringify(data.detail);
@@ -160,7 +220,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = 60000): 
         /* ignore — keep the bare status message */
       }
     }
-    throw new ApiError(message, res.status, details);
+    throw new ApiError(code ? `${message} [${code}]` : message, res.status, details, code);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
@@ -196,7 +256,8 @@ export const api = {
     }>(`/api/projects/${id}/story-title/generate`, { method: "POST" }),
   projectTimings: (id: string) => request<{ timings: StageTiming[] }>(`/api/projects/${id}/timings`),
   createProject: (form: FormData) =>
-    request<ProjectPayload>("/api/projects", { method: "POST", body: form }),
+    // Full-movie upload: no client timeout (was 60s -> false "port 8000").
+    request<ProjectPayload>("/api/projects", { method: "POST", body: form }, 0),
   deleteProject: (id: string) =>
     request<{ ok: boolean }>(`/api/projects/${id}`, { method: "DELETE" }),
   startProject: (id: string, testSeconds?: number, speedPreset: "fast" | "balanced" | "quality" = "balanced") =>
@@ -205,7 +266,8 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ test_seconds: testSeconds || null, speed_preset: speedPreset }),
-      }
+      },
+      180000
     ),
   resumeProject: (id: string) =>
     request<ResumeResult>(`/api/projects/${id}/resume`, { method: "POST" }),
@@ -224,7 +286,7 @@ export const api = {
       res = await fetch(`${API_BASE}/api/projects/${id}/logs`, { cache: "no-store" });
     } catch {
       throw new ApiError(
-        "មិនអាចភ្ជាប់ទៅ backend បានទេ។ សូមពិនិត្យថា API កំពុងដំណើរការនៅ port 8000។"
+        "មិនអាចភ្ជាប់ទៅ backend បានទេ — សូមប្រាកដថា CamDub backend កំពុងដំណើរការ រួចព្យាយាមម្តងទៀត។"
       );
     }
     if (!res.ok) {
@@ -276,27 +338,55 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
   coverage: (id: string) =>
-    request<{ coverage: number; missing: number; total: number; translation_issues: number; flags: SegmentFlag[]; blocking: boolean }>(
-      `/api/projects/${id}/coverage`
-    ),
+    request<CoverageResult>(`/api/projects/${id}/coverage`),
   // Phase 1 — Copyright Risk Check: read-only, no data is changed.
   copyrightCheck: (id: string) =>
     request<CopyrightCheck>(`/api/projects/${id}/copyright-check`, undefined, 15000),
   verify: (id: string, overrideCoverage = false) =>
-    request<{ ok: boolean; coverage: number; flags: SegmentFlag[]; total: number }>(
+    request<{ ok: boolean; coverage: number; flags: SegmentFlag[]; total: number; fixed?: number; remaining?: number; needs_human?: RepairResult["needs_human"] }>(
       `/api/projects/${id}/verify`,
-      { method: "POST", body: JSON.stringify({ override_coverage: overrideCoverage }) }
+      { method: "POST", body: JSON.stringify({ override_coverage: overrideCoverage }) },
+      30 * 60 * 1000
     ),
-  repairTranslationIssues: (id: string) =>
-    request<{
-      ok: boolean;
-      reviewed: number;
-      changed: number;
-      locked: number;
-      remaining: number;
-      reprocess_started: boolean;
-      coverage: number;
-    }>(`/api/projects/${id}/repair-translation-issues`, { method: "POST" }),
+  repairTranslationIssues: (id: string, segmentIds?: number[]) =>
+    request<RepairResult>(
+      `/api/projects/${id}/repair-translation-issues`,
+      {
+        method: "POST",
+        body: JSON.stringify(segmentIds?.length ? { segment_ids: segmentIds } : {}),
+      },
+      30 * 60 * 1000
+    ),
+  // v3.0 recovery: re-upload/relink the source video when its file was
+  // deleted from disk. Multipart field name: "file".
+  relinkSource: (id: string, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<{ ok: boolean; video_url?: string | null; source_missing?: boolean }>(
+      `/api/projects/${id}/relink-source`,
+      { method: "POST", body: form },
+      0
+    );
+  },
+  // v3.0 recovery: regenerate ONLY the dialogue lines whose voice file is
+  // missing (never all lines). Backend may answer synchronously with
+  // counts or start a job ({status:"running"}); UI handles both.
+  regenerateMissingVoice: (id: string) =>
+    request<{ ok: boolean; status?: string; generated?: number; missing?: number; remaining?: number; adopted?: number; missing_total?: number; error_km?: string | null }>(
+      `/api/projects/${id}/recover-voice`,
+      { method: "POST", body: JSON.stringify({}) },
+      60 * 1000
+    ),
+  recoverVoiceStatus: (id: string) =>
+    request<{ status: string; phase?: string; total_dialogue?: number; already_ready?: number; adopted?: number; missing_total?: number; generated?: number; failed?: number; failed_line_numbers?: number[]; error_km?: string | null }>(
+      `/api/projects/${id}/recover-voice/status`
+    ),
+  regenerateBackground: (id: string) =>
+    request<{ ok: boolean; status?: string; background_present?: boolean; message_km?: string }>(
+      `/api/projects/${id}/regenerate-background`,
+      { method: "POST", body: JSON.stringify({}) },
+      60 * 1000
+    ),
 
   segments: (id: string) =>
     request<{ segments: Segment[] }>(`/api/projects/${id}/segments`),
@@ -312,7 +402,8 @@ export const api = {
   refineAll: (projectId: string, mode: string) =>
     request<{ ok: boolean; updated: number; segments: Segment[] }>(
       `/api/projects/${projectId}/refine`,
-      { method: "POST", body: JSON.stringify({ mode }) }
+      { method: "POST", body: JSON.stringify({ mode }) },
+      30 * 60 * 1000
     ),
   segmentTts: (id: number, body?: { voice?: string; preset?: string }) =>
     request<Segment>(`/api/segments/${id}/tts`, {

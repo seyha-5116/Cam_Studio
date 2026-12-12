@@ -387,18 +387,34 @@ async def review_flagged_segments(
     settings: dict,
     *,
     segments: list[dict] | None = None,
+    only_segment_ids: list[int] | set[int] | None = None,
+    on_progress=None,
 ) -> dict[str, Any]:
     """One AI review pass over the currently flagged translation lines.
 
-    Shared by the pipeline auto-repair loop and the Repair button endpoint,
-    so both ask the AI the same way and both remember its answers.
+    v3.0 resilience contract (the old version collected every decision
+    first and applied them only after ALL batches, so one bad AI reply
+    in batch 30 of 49 raised ValueError, aborted the whole repair and
+    saved NOTHING -- the user saw a bare 500 and 386 lines stayed
+    flagged forever):
 
-    Lines already declared "needs a human" are skipped — the AI is never
-    re-asked about them until a human edits the text. A line the AI cannot
-    fix in REPAIR_FAIL_LIMIT attempts is declared "needs a human" with its
-    exact reason, so the same lines stop coming back on every run.
-    Raises the provider error when the AI call itself fails (the caller
-    turns it into a 503 or logs it and stops the loop).
+    * Batches of 8 are applied and saved one batch at a time, so
+      progress already made survives any later failure (including the
+      HTTP request timing out in the frontend proxy).
+    * A batch whose reply is unusable (invalid JSON / provider error)
+      is retried once, then skipped and reported in ``failed_batches``
+      with its segment ids and line numbers. It never aborts the rest.
+    * Three consecutive provider failures trip a circuit breaker: the
+      remaining batches are reported as failed without burning more
+      calls against a dead provider.
+    * ``only_segment_ids`` re-reviews exactly those lines (the
+      retry-failed-only path); it also bypasses the needs-human skip,
+      because the user explicitly asked for those lines again.
+    * Lines already declared "needs a human" are otherwise skipped --
+      the AI is never re-asked about them until a human edits the text.
+    * This function no longer raises for a bad batch reply or a
+      provider error; the structured result says what was fixed, what
+      remains, which batches failed and which lines need a human.
     """
     current = segments if segments is not None else get_segments(project_id)
     spoken = [s for s in current if not s.get("non_dialogue")]
@@ -412,22 +428,31 @@ async def review_flagged_segments(
     }
     by_id = {segment["id"]: position for position, segment in enumerate(spoken)}
     targets = [spoken[by_id[sid]] for sid in flagged_ids if sid in by_id]
+    if only_segment_ids is not None:
+        wanted = {int(sid) for sid in only_segment_ids}
+        targets = [seg for seg in targets if seg["id"] in wanted]
     locked = [seg for seg in targets if seg.get("locked")]
     targets = [seg for seg in targets if not seg.get("locked")]
 
     memory = get_repair_review(project_id)
-    skipped_ids = {
-        seg["id"] for seg in targets if memory.get(seg["id"], {}).get("needs_human")
-    }
+    if only_segment_ids is not None:
+        skipped_ids: set[int] = set()
+    else:
+        skipped_ids = {
+            seg["id"] for seg in targets if memory.get(seg["id"], {}).get("needs_human")
+        }
     reviewable = [seg for seg in targets if seg["id"] not in skipped_ids]
 
     def _remaining_now() -> int:
         return translation_issue_count(get_flags(project_id), spoken)
 
-    if not reviewable:
-        return {
+    def _result(**overrides: Any) -> dict[str, Any]:
+        needs_human = _needs_human_list(project_id)
+        base: dict[str, Any] = {
+            "ok": True,
             "reviewed": 0,
             "changed": 0,
+            "failed": 0,
             "locked": len(locked),
             "remaining": _remaining_now(),
             "coverage": coverage_of(spoken),
@@ -435,148 +460,212 @@ async def review_flagged_segments(
             "passed_ids": [],
             "changed_ids": [],
             "fixed": [],
-            "needs_human": _needs_human_list(project_id),
+            "fixed_line_numbers": [],
+            "needs_human": needs_human,
+            "needs_human_line_numbers": [
+                int(item["idx"]) + 1 for item in needs_human
+            ],
             "skipped": len(skipped_ids),
+            "failed_batches": [],
+            "failed_segment_ids": [],
+            "error_km": None,
         }
+        base.update(overrides)
+        return base
 
-    decisions: dict[int, dict[str, Any]] = {}
-    batch_size = 8
-    ordered = sorted(reviewable, key=lambda item: _safe_int(item.get("idx")))
-    for offset in range(0, len(ordered), batch_size):
-        batch = ordered[offset : offset + batch_size]
-        lines = []
-        for segment in batch:
-            position = by_id[segment["id"]]
-            before = spoken[max(0, position - 1)] if position else None
-            after = spoken[position + 1] if position + 1 < len(spoken) else None
-            reasons = [
-                str(flag.get("reason") or flag.get("kind"))
-                for flag in flags
-                if flag.get("segment_id") == segment["id"]
-                and flag.get("kind") in TRANSLATION_FLAG_KINDS
-            ]
-            record = {
-                "idx": segment.get("idx"),
-                "source_zh": segment.get("text_zh") or "",
-                "current_khmer": segment.get("text_km_final") or "",
-                "flag_notes": reasons,
-                "previous": (before or {}).get("text_km_final") or "",
-                "following": (after or {}).get("text_km_final") or "",
-            }
-            lines.append(json.dumps(record, ensure_ascii=False))
-        reply = await llm.complete(
-            "Review these flagged subtitle lines. Return one decision per idx:\n"
-            + "\n".join(lines),
-            REPAIR_SYSTEM,
-            {**settings, "llm_retries": 1},
-            retries=1,
-        )
-        parsed = llm.repair_json(reply or "")
-        raw = parsed.get("segments") if isinstance(parsed, dict) else None
-        if not isinstance(raw, dict):
-            raise ValueError("AI returned an invalid review response")
-        for segment in batch:
-            verdict = raw.get(str(segment.get("idx")))
-            if isinstance(verdict, dict):
-                decisions[segment["id"]] = verdict
+    if not reviewable:
+        return _result()
 
     changed_ids: set[int] = set()
     reviewed_ids: set[int] = set()
-    passed_ids: set[int] = set()  # LLM "pass" verdicts: exempt from re-flagging below
-    failed_ids: set[int] = set()  # attempts recorded (no verdict / failed fix / review)
-    for segment in reviewable:
-        verdict = decisions.get(segment["id"])
-        prev = memory.get(segment["id"], {})
-        attempts = int(prev.get("attempts") or 0) + 1
-        flag_reasons = "; ".join(
+    passed_ids: set[int] = set()
+    failed_ids: set[int] = set()
+    failed_batches: list[dict[str, Any]] = []
+    batch_size = 8
+    ordered = sorted(reviewable, key=lambda item: _safe_int(item.get("idx")))
+    batches = [
+        ordered[offset : offset + batch_size]
+        for offset in range(0, len(ordered), batch_size)
+    ]
+    consecutive_provider_failures = 0
+
+    def _flag_reasons(segment: dict) -> str:
+        return "; ".join(
             str(flag.get("reason") or flag.get("kind"))
             for flag in flags
             if flag.get("segment_id") == segment["id"]
             and flag.get("kind") in TRANSLATION_FLAG_KINDS
         ) or "ប្រយោគនេះមានសញ្ញាបញ្ហាបកប្រែ"
-        if not verdict:
-            # The AI skipped this line entirely: count the attempt so the
-            # line is declared needs-human after repeated skips instead of
-            # being re-asked forever.
-            _record_failed_attempt(
-                project_id, segment["id"], attempts, "no_verdict",
-                "AI មិនបានផ្តល់ការសម្រេចសម្រាប់ប្រយោគនេះ",
-            )
-            failed_ids.add(segment["id"])
-            continue
-        action = str(verdict.get("action") or "review").lower()
-        original = str(segment.get("text_km_final") or "").strip()
-        candidate = str(verdict.get("text") or "").strip()
-        verdict_reason = str(verdict.get("reason") or "").strip() or flag_reasons
-        if action == "pass" and valid_khmer(original):
-            clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
-            reviewed_ids.add(segment["id"])
-            passed_ids.add(segment["id"])
-            record_repair_review(
-                project_id, segment["id"],
-                attempts=attempts, verdict="pass", reason=verdict_reason,
-            )
-        elif action == "fix":
-            # Do not discard a fix solely because it still contains foreign
-            # script on first check: strip the foreign characters and accept
-            # the cleaned line if it is valid Khmer. Only a candidate that is
-            # still invalid after cleanup keeps its flag.
-            cleaned = FOREIGN_SCRIPT_RE.sub("", candidate).strip()
-            accepted = candidate if valid_khmer(candidate) else (cleaned if valid_khmer(cleaned) else "")
-            if not accepted:
-                _record_failed_attempt(
-                    project_id, segment["id"], attempts, "fix_failed",
-                    f"AI មិនអាចកែប្រយោគនេះបាន៖ {flag_reasons}",
-                )
-                failed_ids.add(segment["id"])
-                continue
-            # Clear the old flags (including LLM "meaning" flags, which
-            # refresh_basic_flags never re-derives and never clears) so a
-            # successful fix actually leaves the line unflagged.
-            clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
-            reviewed_ids.add(segment["id"])
-            if accepted != original:
-                add_version(segment["id"], "ai_repair", original)
-                update_segment(
-                    segment["id"],
-                    text_km_final=accepted,
-                    refined=1,
-                    tts_path=None,
-                    tts_duration=None,
-                    tts_status="pending",
-                )
-                segment["text_km_final"] = accepted
-                segment["tts_path"] = None
-                segment["tts_duration"] = None
-                segment["tts_status"] = "pending"
-                changed_ids.add(segment["id"])
-            else:
-                # The AI "fixed" the line by returning the same text: the
-                # fix changed nothing, so the flag will return. Count the
-                # attempt instead of looping on identical text.
-                _record_failed_attempt(
-                    project_id, segment["id"], attempts, "fix_no_change",
-                    f"AI បានពិនិត្យហើយតែមិនបានកែអ្វីទេ៖ {flag_reasons}",
-                )
-                failed_ids.add(segment["id"])
-                continue
-            record_repair_review(
-                project_id, segment["id"],
-                attempts=attempts, verdict="fix", reason=verdict_reason,
-            )
-        else:  # "review" (or anything else): the AI is unsure — a human decides.
-            _record_failed_attempt(
-                project_id, segment["id"], attempts, "review", verdict_reason,
-            )
-            failed_ids.add(segment["id"])
 
-    # Re-run the deterministic checks on the new text, but do not re-add the
-    # numbers/glossary flags the LLM just reviewed and passed: that was the
-    # pass -> re-add loop that kept repaired segments blocked forever.
-    # Persist the "pass" verdicts as well: the export gate runs its own
-    # refresh afterwards, and without a stored exemption it would re-add
-    # the same flags and block the export again. A changed line gets a
-    # fresh check instead, so drop any old exemption for it.
+    def _apply_batch(batch: list[dict], decisions: dict[int, dict]) -> None:
+        """Apply + persist one batch's verdicts immediately."""
+        for segment in batch:
+            verdict = decisions.get(segment["id"])
+            prev = memory.get(segment["id"], {})
+            attempts = int(prev.get("attempts") or 0) + 1
+            flag_reasons = _flag_reasons(segment)
+            if not verdict:
+                _record_failed_attempt(
+                    project_id, segment["id"], attempts, "no_verdict",
+                    "AI មិនបានផ្តល់ការសម្រេចសម្រាប់ប្រយោគនេះ",
+                )
+                failed_ids.add(segment["id"])
+                continue
+            action = str(verdict.get("action") or "review").lower()
+            original = str(segment.get("text_km_final") or "").strip()
+            candidate = str(verdict.get("text") or "").strip()
+            verdict_reason = str(verdict.get("reason") or "").strip() or flag_reasons
+            if action == "pass" and valid_khmer(original):
+                clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
+                reviewed_ids.add(segment["id"])
+                passed_ids.add(segment["id"])
+                record_repair_review(
+                    project_id, segment["id"],
+                    attempts=attempts, verdict="pass", reason=verdict_reason,
+                )
+            elif action == "fix":
+                cleaned = FOREIGN_SCRIPT_RE.sub("", candidate).strip()
+                accepted = candidate if valid_khmer(candidate) else (cleaned if valid_khmer(cleaned) else "")
+                if not accepted:
+                    _record_failed_attempt(
+                        project_id, segment["id"], attempts, "fix_failed",
+                        f"AI មិនអាចកែប្រយោគនេះបាន៖ {flag_reasons}",
+                    )
+                    failed_ids.add(segment["id"])
+                    continue
+                clear_segment_flags_by_kind(segment["id"], TRANSLATION_FLAG_KINDS)
+                reviewed_ids.add(segment["id"])
+                if accepted != original:
+                    add_version(segment["id"], "ai_repair", original)
+                    update_segment(
+                        segment["id"],
+                        text_km_final=accepted,
+                        refined=1,
+                        tts_path=None,
+                        tts_duration=None,
+                        tts_status="pending",
+                    )
+                    segment["text_km_final"] = accepted
+                    segment["tts_path"] = None
+                    segment["tts_duration"] = None
+                    segment["tts_status"] = "pending"
+                    changed_ids.add(segment["id"])
+                else:
+                    _record_failed_attempt(
+                        project_id, segment["id"], attempts, "fix_no_change",
+                        f"AI បានពិនិត្យហើយតែមិនបានកែអ្វីទេ៖ {flag_reasons}",
+                    )
+                    failed_ids.add(segment["id"])
+                    continue
+                record_repair_review(
+                    project_id, segment["id"],
+                    attempts=attempts, verdict="fix", reason=verdict_reason,
+                )
+            else:
+                _record_failed_attempt(
+                    project_id, segment["id"], attempts, "review", verdict_reason,
+                )
+                failed_ids.add(segment["id"])
+
+    for batch_index, batch in enumerate(batches):
+        line_numbers = [_safe_int(seg.get("idx")) + 1 for seg in batch]
+        if consecutive_provider_failures >= 3:
+            failed_batches.append({
+                "batch_index": batch_index,
+                "segment_ids": [seg["id"] for seg in batch],
+                "line_numbers": line_numbers,
+                "error_kind": "provider_unreachable",
+                "message_km": "AI provider មិនឆ្លើយតប — បានរំលងក្រុមនេះ។ សូមពិនិត្យ Settings រួចចុចព្យាយាមក្រុមដែលបរាជ័យម្ដងទៀត។",
+            })
+            failed_ids.update(seg["id"] for seg in batch)
+            continue
+        lines = []
+        for segment in batch:
+            position = by_id[segment["id"]]
+            before = spoken[max(0, position - 1)] if position else None
+            after = spoken[position + 1] if position + 1 < len(spoken) else None
+            record = {
+                "idx": segment.get("idx"),
+                "source_zh": segment.get("text_zh") or "",
+                "current_khmer": segment.get("text_km_final") or "",
+                "flag_notes": [
+                    str(flag.get("reason") or flag.get("kind"))
+                    for flag in flags
+                    if flag.get("segment_id") == segment["id"]
+                    and flag.get("kind") in TRANSLATION_FLAG_KINDS
+                ],
+                "previous": (before or {}).get("text_km_final") or "",
+                "following": (after or {}).get("text_km_final") or "",
+            }
+            lines.append(json.dumps(record, ensure_ascii=False))
+        prompt = (
+            "Review these flagged subtitle lines. Return one decision per idx:\n"
+            + "\n".join(lines)
+        )
+        decisions: dict[int, dict] | None = None
+        last_error_kind = "invalid_response"
+        last_error_km = "AI បានឆ្លើយតបមិនត្រឹមត្រូវសម្រាប់ក្រុមនេះ។"
+        for _attempt in range(2):  # one retry, then skip-and-continue
+            try:
+                reply = await llm.complete(
+                    prompt,
+                    REPAIR_SYSTEM,
+                    {**settings, "llm_retries": 1},
+                    retries=1,
+                )
+            except Exception as exc:  # provider error: never abort the repair
+                last_error_kind = "provider_error"
+                last_error_km = (
+                    "ការតភ្ជាប់ AI បរាជ័យសម្រាប់ក្រុមនេះ។ "
+                    "សូមពិនិត្យ Settings → Test connection រួចព្យាយាមក្រុមដែលបរាជ័យម្ដងទៀត។"
+                )
+                LOGGER.warning(
+                    "Repair batch %d/%d provider failure for %s (%s)",
+                    batch_index + 1, len(batches), project_id, type(exc).__name__,
+                )
+                continue
+            parsed = llm.repair_json(reply or "")
+            raw = parsed.get("segments") if isinstance(parsed, dict) else None
+            if not isinstance(raw, dict):
+                last_error_kind = "invalid_response"
+                last_error_km = "AI បានឆ្លើយតបមិនត្រឹមត្រូវសម្រាប់ក្រុមនេះ (មិនមែន JSON ដែលរំពឹង)។"
+                LOGGER.warning(
+                    "Repair batch %d/%d invalid AI reply for %s",
+                    batch_index + 1, len(batches), project_id,
+                )
+                continue
+            decisions = {}
+            for segment in batch:
+                verdict = raw.get(str(segment.get("idx")))
+                if isinstance(verdict, dict):
+                    decisions[segment["id"]] = verdict
+            break
+        if decisions is None:
+            if last_error_kind == "provider_error":
+                consecutive_provider_failures += 1
+            failed_batches.append({
+                "batch_index": batch_index,
+                "segment_ids": [seg["id"] for seg in batch],
+                "line_numbers": line_numbers,
+                "error_kind": last_error_kind,
+                "message_km": last_error_km,
+            })
+            failed_ids.update(seg["id"] for seg in batch)
+        else:
+            consecutive_provider_failures = 0
+            _apply_batch(batch, decisions)
+        if on_progress is not None:
+            try:
+                on_progress({
+                    "batch_index": batch_index,
+                    "batches_total": len(batches),
+                    "reviewed": len(reviewed_ids),
+                    "changed": len(changed_ids),
+                    "failed_batches": len(failed_batches),
+                })
+            except Exception:
+                LOGGER.debug("Repair progress callback failed", exc_info=True)
+
     if passed_ids:
         add_flag_exemptions(project_id, passed_ids, {"numbers", "glossary"})
     for segment_id in changed_ids:
@@ -586,24 +675,34 @@ async def review_flagged_segments(
         spoken,
         exempt={segment_id: {"numbers", "glossary"} for segment_id in passed_ids},
     )
-    return {
-        "reviewed": len(reviewed_ids),
-        "changed": len(changed_ids),
-        "failed": len(failed_ids),
-        "locked": len(locked),
-        "remaining": _remaining_now(),
-        "coverage": coverage_of(spoken),
-        "passed": sorted(_safe_int(spoken[by_id[sid]].get("idx")) for sid in passed_ids),
-        "passed_ids": sorted(passed_ids),
-        "changed_ids": sorted(changed_ids),
-        "fixed": [
-            {"idx": _safe_int(spoken[by_id[sid]].get("idx"))}
-            for sid in sorted(changed_ids, key=lambda sid: _safe_int(spoken[by_id[sid]].get("idx")))
+    fixed_sorted = sorted(
+        changed_ids, key=lambda sid: _safe_int(spoken[by_id[sid]].get("idx"))
+    )
+    error_km = None
+    if failed_batches and not reviewed_ids:
+        error_km = failed_batches[0]["message_km"]
+    return _result(
+        ok=bool(reviewed_ids) or not failed_batches,
+        reviewed=len(reviewed_ids),
+        changed=len(changed_ids),
+        failed=len(failed_ids),
+        passed=sorted(_safe_int(spoken[by_id[sid]].get("idx")) for sid in passed_ids),
+        passed_ids=sorted(passed_ids),
+        changed_ids=sorted(changed_ids),
+        fixed=[
+            {"idx": _safe_int(spoken[by_id[sid]].get("idx")),
+             "line": _safe_int(spoken[by_id[sid]].get("idx")) + 1}
+            for sid in fixed_sorted
         ],
-        "needs_human": _needs_human_list(project_id),
-        "skipped": len(skipped_ids),
-    }
-
+        fixed_line_numbers=[
+            _safe_int(spoken[by_id[sid]].get("idx")) + 1 for sid in fixed_sorted
+        ],
+        failed_batches=failed_batches,
+        failed_segment_ids=sorted(
+            {sid for batch in failed_batches for sid in batch["segment_ids"]}
+        ),
+        error_km=error_km,
+    )
 
 def _record_failed_attempt(
     project_id: str,

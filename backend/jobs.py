@@ -54,38 +54,82 @@ _DEVICE_CACHE: str | None = None
 
 
 def detect_device() -> str:
-    """'cuda' when an NVIDIA GPU is usable, else 'cpu' (P7).
+    """'cuda' when an NVIDIA GPU is present, else 'cpu' (P7).
 
-    Cached per process. torch is tried first (no import at module load,
-    so a missing torch never breaks the API); nvidia-smi is the fallback
-    probe. Any failure means CPU — with a warning flag in the job state
-    set by the caller when the user asked for CUDA explicitly.
+    Cached per process. v3.0: probe with nvidia-smi ONLY. The old code
+    imported torch first -- on John's 8 GB laptop that import takes
+    tens of seconds and hundreds of MB, and it ran synchronously on
+    the event loop inside POST /start (via router.device() /
+    dispatch_once), freezing the whole backend until the frontend
+    proxy timed out with a bare "error port 8000". The STT stage does
+    its own real CUDA-runtime check (providers/stt.cuda_runtime_status)
+    before loading a model, so this label only needs the GPU's
+    presence, which nvidia-smi answers in milliseconds.
     """
     global _DEVICE_CACHE
     if _DEVICE_CACHE is not None:
         return _DEVICE_CACHE
     device = "cpu"
     try:
-        import torch  # type: ignore[import-not-found]
+        import subprocess
 
-        if torch.cuda.is_available():
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode == 0 and (proc.stdout or "").strip():
             device = "cuda"
     except Exception:
-        try:
-            import subprocess
-
-            proc = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if proc.returncode == 0 and (proc.stdout or "").strip():
-                device = "cuda"
-        except Exception:
-            device = "cpu"
+        device = "cpu"
     _DEVICE_CACHE = device
     return device
+
+
+# The API event loop, captured at startup (main.lifespan) and whenever a
+# job is started from async code. jobs.start() must also work from plain
+# worker threads (router dispatcher tick, export auto-fix, settings
+# test): asyncio.create_task() there raises "no running event loop",
+# which used to surface as a bare 500 / a job that silently never ran.
+_MAIN_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def set_event_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    global _MAIN_LOOP
+    try:
+        _MAIN_LOOP = loop or asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+
+
+def _spawn(coro, registry: dict, key: str) -> bool:
+    """Create ``coro`` as a task on the API loop from any thread."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = _MAIN_LOOP
+    if loop is None or loop.is_closed():
+        coro.close()
+        LOGGER.error("Cannot start background work for %s: no event loop", key)
+        return False
+    if loop is _MAIN_LOOP or _MAIN_LOOP is None:
+        set_event_loop(loop)
+
+    def _create() -> None:
+        task = asyncio.create_task(coro)
+        registry[key] = task
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        _create()
+    else:
+        loop.call_soon_threadsafe(_create)
+    return True
+
 
 # Job errors that must NOT be auto-resumed on backend restart: the job would
 # pause again immediately (missing LLM key / bad key / unknown model / no
@@ -190,10 +234,7 @@ def schedule_story_title(project_id: str, *, force: bool = False) -> bool:
         story_title_status="generating",
         story_title_error=None,
     )
-    task = asyncio.create_task(generate_story_title(project_id))
-    STORY_TITLE_TASKS[project_id] = task
-    task.add_done_callback(lambda completed, pid=project_id: STORY_TITLE_TASKS.pop(pid, None))
-    return True
+    return _spawn(generate_story_title(project_id), STORY_TITLE_TASKS, project_id)
 
 
 def initial_states() -> list[dict[str, Any]]:
@@ -911,8 +952,13 @@ def start(project_id: str, *, resume: bool = False) -> bool:
         stage_states=states,
         error=None,
     )
-    task = asyncio.create_task(run_pipeline(project_id))
-    TASKS[project_id] = task
+    if not _spawn(run_pipeline(project_id), TASKS, project_id):
+        update_project(
+            project_id,
+            status="failed",
+            error="មិនអាចចាប់ផ្តើមដំណើរការបានទេ (backend event loop មិនដំណើរការ)។ សូម restart backend រួចព្យាយាមម្ដងទៀត។",
+        )
+        return False
     return True
 
 

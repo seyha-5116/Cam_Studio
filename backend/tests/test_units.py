@@ -72,6 +72,22 @@ def tearDownModule() -> None:
     _MODULE_DB_DIR.cleanup()
 
 
+def _write_loud_wav(path: Path) -> Path:
+    """Real audible clip: the v3.0 voice gate listens, fake bytes fail."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(
+            b"".join(
+                struct.pack("<h", int(10000 * math.sin(i / 10)))
+                for i in range(8000)
+            )
+        )
+    return path
+
+
 class TitleTests(unittest.TestCase):
     def test_strips_upload_junk(self) -> None:
         raw = "【高清】烟火人家 第04集 [ENG SUB] #shorts 1080p"
@@ -514,7 +530,7 @@ class TimingTests(unittest.TestCase):
             root = Path(temp_dir)
             clip = root / "clip.mp3"
             background = root / "background.wav"
-            clip.write_bytes(b"audio")
+            _write_loud_wav(clip)
             background.write_bytes(b"background")
             graphs = []
             commands = []
@@ -586,7 +602,7 @@ class TimingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             clip = root / "clip.mp3"
-            clip.write_bytes(b"audio")
+            _write_loud_wav(clip)
             graphs = []
 
             def fake_run(args, **_kwargs):
@@ -641,7 +657,7 @@ class TimingTests(unittest.TestCase):
             background = root / "audio" / "background.wav"
             out_dir = root / "exports"
             source.write_bytes(b"source")
-            clip.write_bytes(b"audio")
+            _write_loud_wav(clip)
             background.parent.mkdir()
             background.write_bytes(b"background")
             out_dir.mkdir()
@@ -692,7 +708,7 @@ class TimingTests(unittest.TestCase):
                         "idx": 0,
                         "start": 1,
                         "end": 2.5,
-                        "tts_path": "projects/prj_1234567890/tts/clip.mp3",
+                        "tts_path": "clip.mp3",
                         "tts_duration": 1.8,
                         "text_km_final": "សួស្តី ខ្ញុំជាចុងភៅ។",
                     }],
@@ -719,7 +735,7 @@ class TimingTests(unittest.TestCase):
             clip = root / "clip.mp3"
             out_dir = root / "exports"
             source.write_bytes(b"source")
-            clip.write_bytes(b"audio")
+            _write_loud_wav(clip)
             out_dir.mkdir()
             output = out_dir / "khmerdub_dub.mp4"
             output.write_bytes(b"previous valid render")
@@ -782,7 +798,7 @@ class TimingTests(unittest.TestCase):
             source = root / "source.mp4"
             clip = root / "clip.mp3"
             source.write_bytes(b"source")
-            clip.write_bytes(b"audio")
+            _write_loud_wav(clip)
             with (
                 patch.object(main, "ffmpeg_path", return_value="ffmpeg"),
                 patch.object(main, "_source_file", return_value=source),
@@ -1974,7 +1990,7 @@ class ApiRegressionTests(unittest.TestCase):
             main.export_project(project_id, main.ExportBody(format="bundle", include_source=False))
         self.assertEqual(missing_file.exception.status_code, 409)
 
-        clip.write_bytes(b"regenerated audio")
+        _write_loud_wav(clip)
         db.update_segment(
             segment_id,
             tts_path=main.project_media_ref(project_id, clip),
@@ -2063,7 +2079,7 @@ class ApiRegressionTests(unittest.TestCase):
         project_id = project["id"]
         clip = project_dir(project_id) / "tts" / "seg_000.wav"
         clip.parent.mkdir(parents=True, exist_ok=True)
-        clip.write_bytes(b"audio")
+        _write_loud_wav(clip)
         db.insert_segments(
             project_id,
             [{

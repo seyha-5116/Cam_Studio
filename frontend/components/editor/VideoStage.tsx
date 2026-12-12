@@ -27,6 +27,9 @@ export function VideoStage({
   dubVolume,
   backgroundVolume,
   hideHeader = false,
+  reference = false,
+  onRelinkSource,
+  relinking = false,
 }: {
   videoUrl: string | null | undefined;
   backgroundAudioUrl: string | null | undefined;
@@ -65,6 +68,14 @@ export function VideoStage({
    *  The editor page renders EditorPreviewHeader above the stage
    *  instead (Phase 4) — one primary place for preview framing. */
   hideHeader?: boolean;
+  /** Reference-layout variant: fill the centre column, no native controls
+   *  and no old bottom chrome (the page owns the one transport). Playback,
+   *  dub/background sync, captions and badge drag are unchanged. */
+  reference?: boolean;
+  /** v3.0: called with the re-uploaded source file when the original
+   * video file is missing from disk (preview cannot play). */
+  onRelinkSource?: (file: File) => void;
+  relinking?: boolean;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -377,8 +388,8 @@ export function VideoStage({
 
   if (!videoUrl || failed) {
     return (
-      <div className="panel overflow-hidden">
-        <div className="relative flex aspect-video max-h-[420px] w-full items-center justify-center bg-black/40">
+      <div className={reference ? "video-stage-reference overflow-hidden bg-black" : "panel overflow-hidden"}>
+        <div className={reference ? "relative flex h-full w-full items-center justify-center bg-black/40" : "relative flex aspect-video max-h-[420px] w-full items-center justify-center bg-black/40"}>
           {poster ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={assetUrl(poster)} alt="" className="absolute inset-0 h-full w-full object-cover opacity-30" />
@@ -387,12 +398,33 @@ export function VideoStage({
             <div className="grid h-14 w-14 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[0.04] text-white/60">
               <Film size={22} />
             </div>
-            <div className="font-khmer text-[14px] text-white/60">
-              {failed ? "មិនអាចលេងវីដេអូនេះក្នុង browser បានទេ" : "មិនទាន់មានវីដេអូសម្រាប់គម្រោងនេះ"}
+            <div className="font-khmer text-[14px] text-white/80">
+              {failed
+                ? "រកមិនឃើញឯកសារវីដេអូដើមទេ — វាអាចត្រូវបានលុបចេញពីថាស។ (Source video file is missing from disk.)"
+                : "មិនទាន់មានវីដេអូសម្រាប់គម្រោងនេះទេ។ (No source video yet.)"}
             </div>
             <p className="font-khmer text-xs leading-relaxed text-white/60">
-              អ្នកនៅតែអាចកែអត្ថបទ និងសាកល្បងសំឡេងតាមប្រយោគបានធម្មតា។
+              អត្ថបទ និងសំឡេងខ្មែរនៅតែមានដដែល។ សូមផ្ទុកវីដេអូដើមឡើងវិញ ដើម្បីភ្ជាប់វាមកគម្រោងនេះវិញ — មិនចាំបាច់ដំណើរការឡើងវិញទេ។
             </p>
+            {onRelinkSource ? (
+              <label
+                className="btn btn-primary btn-sm cursor-pointer"
+                title="Re-upload the original video file to relink it to this project"
+              >
+                <span className="font-khmer">{relinking ? "កំពុងផ្ទុកឡើង…" : "ផ្ទុកវីដេអូដើមឡើងវិញ (Relink)"}</span>
+                <input
+                  type="file"
+                  accept="video/*,.mkv,.avi,.mov,.mp4,.webm"
+                  className="hidden"
+                  disabled={relinking}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) onRelinkSource(file);
+                  }}
+                />
+              </label>
+            ) : null}
           </div>
           {caption && showCaptions ? <Caption segment={caption} speaker={speakerMap[caption.speaker_id || ""]} design={design} /> : null}
           <CreatorMark design={design} onPosition={onDesignChange} time={videoTime} playing={videoPlaying} />
@@ -402,8 +434,8 @@ export function VideoStage({
   }
 
   return (
-    <div className="panel overflow-hidden">
-      {!hideHeader && (
+    <div className={reference ? "video-stage-reference flex h-full flex-col overflow-hidden bg-black" : "panel overflow-hidden"}>
+      {!hideHeader && !reference && (
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-white/[0.06] bg-black/20 px-3 py-3 sm:px-4">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5" role="group" aria-label="Video frame ratio">
@@ -488,16 +520,16 @@ export function VideoStage({
         </div>
       </div>
       )}
-      <div className="bg-[#050909] px-2 py-3 sm:px-5 sm:py-5">
+      <div className={reference ? "relative min-h-0 flex-1 bg-black" : "bg-[#050909] px-2 py-3 sm:px-5 sm:py-5"}>
         <div
-          className="relative mx-auto overflow-hidden bg-black shadow-[0_16px_50px_rgba(0,0,0,0.42)] ring-1 ring-white/[0.08]"
-          style={{ width: "100%", maxWidth: `${frameMaxWidth}px`, aspectRatio: frameRatio }}
+          className={reference ? "relative h-full w-full overflow-hidden bg-black" : "relative mx-auto overflow-hidden bg-black shadow-[0_16px_50px_rgba(0,0,0,0.42)] ring-1 ring-white/[0.08]"}
+          style={reference ? undefined : { width: "100%", maxWidth: `${frameMaxWidth}px`, aspectRatio: frameRatio }}
         >
           <video
             ref={videoRef}
             src={assetUrl(videoUrl)}
             poster={poster ? assetUrl(poster) : undefined}
-            controls
+            controls={!reference}
             preload="metadata"
             playsInline
             muted
@@ -536,10 +568,11 @@ export function VideoStage({
             />
           ) : null}
           {active && showCaptions ? <Caption segment={active} speaker={speakerMap[active.speaker_id || ""]} design={design} /> : null}
-          {design.creatorSafeZone ? <div aria-hidden="true" className="pointer-events-none absolute inset-[6%_6%_20%] z-[5] rounded-lg border border-dashed border-cyan-200/20"><span className="absolute -bottom-5 left-1 text-[10px] text-cyan-100/60">SAFE AREA</span></div> : null}
+          {design.creatorSafeZone ? <div aria-hidden="true" className="pointer-events-none absolute inset-[6%_6%_20%] z-[5] rounded-lg border border-dashed border-cyan-200/20"><span className="absolute -bottom-5 left-1 text-xs text-cyan-100/60">SAFE AREA</span></div> : null}
           <CreatorMark design={design} onPosition={onDesignChange} time={videoTime} playing={videoPlaying} />
         </div>
       </div>
+      {!reference && (
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-white/[0.06] px-3 py-2.5">
         <button
           onClick={() => setDub((value) => !value)}
@@ -597,7 +630,7 @@ export function VideoStage({
             (or is not) visible, so a hidden badge is never a mystery. */}
         <span
           className={cn(
-            "chip text-[11px]",
+            "chip text-xs",
             creatorBadgeVisible ? "chip-jade" : "chip-gold"
           )}
           title={creatorBadgeState}
@@ -613,6 +646,7 @@ export function VideoStage({
           </button>
         ) : null}
       </div>
+      )}
     </div>
   );
 }
