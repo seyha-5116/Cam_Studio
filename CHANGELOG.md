@@ -1,4 +1,21 @@
-﻿# TTS Timeout Fix — Edge TTS បរាជ័យ 1668 ប្រយោគ (timeout)
+# CamDub Studio v3.0 — 2026-12-12
+
+Full audit and bug-fix release. Root causes found in the real codebase and fixed:
+
+- **Retention cleanup deleted unexported movies** (startup + hourly, 24h by folder mtime; manual cleanup deleted every non-busy workspace). Now only exported projects expire, unexported/orphan workspaces are never auto-deleted, manual cleanup requires confirmation, and deletions are logged.
+- **Start "error port 8000"**: uncached heavy health probes on every start, synchronous work on the event loop, uploads spooling to a full C: drive, and a 60s frontend timeout. Fixed with probe caching, worker threads, upload spooling to the temp drive, longer timeouts, and structured Khmer errors (no bare 500).
+- **Missing CSS** (`tokens.css` / `editor-tokens.css` imported but absent) shipped; the app no longer depends on a stale `.next` build.
+- **Editor crash** from hooks called after early returns fixed by the reference-layout editor port.
+- **AI check saved nothing on failure**: repair now applies and persists per batch, retries once then skips, with a circuit breaker and fixed / remaining / needs-human results plus retry-failed-only.
+- **Coverage lied at 100%**: coverage and the export gate now check voice files on disk and listen to them (duration and loudness) and name the missing line.
+- **Recovery**: relink-source (duration-checked), regenerate-background, and recover-voice (adopt surviving clips, generate only the missing ones, resumable).
+- **Version** is v3.0 / 3.0.0 in the UI, Settings, package metadata, and `/api/health`.
+
+Verified: backend 22 new tests pass (full suite 173 passed, 11 pre-existing failures, 3 skipped); frontend typecheck 0 errors and production build OK.
+
+---
+
+# TTS Timeout Fix — Edge TTS បរាជ័យ 1668 ប្រយោគ (timeout)
 
 # TTS Timeout Fix — Edge TTS failed 1668 sentences (timeout)
 
